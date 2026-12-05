@@ -13,43 +13,36 @@ import shutil
 import subprocess
 import time
 from pathlib import Path
-from urllib.parse import urlsplit
 
 from . import __version__
+from .codex_network import account_proxy_environment
+from .errors import is_expired_token
 from .chatgpt import ChatGPTAuthError, _private_directory, _atomic
 
 USAGE_INTERVAL = 900
 USAGE_TIMEOUT = 45
 USAGE_LOCK_TIMEOUT = 3
 RPC_TIMEOUT = 30
+TRANSIENT_USAGE_ERRORS = {"codex_network_error", "codex_workspace_timeout", "codex_connection_error",
+                          "codex_usage_timeout"}
 
 
 class CodexAccountError(ChatGPTAuthError):
-    def __init__(self, message, code):
+    def __init__(self, message, code, *, refreshable=False):
         super().__init__(message)
         self.code = code
+        self.refreshable = refreshable
 
 
 def codex_environment(directory, *, account_metadata=False):
-    """Isolate credentials; opt only account metadata into the service proxy."""
+    """Give this profile its own credentials and the service's network settings."""
     environment = {key: value for key, value in os.environ.items()
                    if not key.startswith("CODEX_") and key not in {
                        "OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_ACCESS_TOKEN",
                        "MODELHARBOR_CODEX_PROXY"}}
     environment["CODEX_HOME"] = str(directory)
-    proxy = os.environ.get("MODELHARBOR_CODEX_PROXY", "").strip() if account_metadata else ""
-    if proxy:
-        try:
-            parsed = urlsplit(proxy)
-            valid = (parsed.scheme in {"http", "https"} and parsed.hostname
-                     and parsed.port and parsed.path in {"", "/"} and not parsed.query and not parsed.fragment)
-        except ValueError:
-            valid = False
-        if not valid:
-            raise CodexAccountError("Codex 代理地址无效，请检查 MODELHARBOR_CODEX_PROXY", "codex_proxy_invalid")
-        # Lowercase variants take precedence in some HTTP stacks.
-        for name in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
-            environment[name] = proxy
+    if account_metadata:
+        environment.update(account_proxy_environment(environment))
     return environment
 
 
@@ -60,10 +53,15 @@ def _rpc_error(error):
         return CodexAccountError("当前 Codex CLI 尚不支持此账号接口，请升级 CLI", "codex_method_unsupported")
     if "workspace routing discovery timed out" in message:
         return CodexAccountError("Codex 工作空间连接超时，请检查部署主机到 OpenAI 的网络或代理；无需重新授权", "codex_workspace_timeout")
+    if any(value in message for value in ("refresh_token_reused", "refresh_token_expired", "refresh_token_invalidated",
+                                          "refresh token has expired", "refresh token expired",
+                                          "invalid_grant", "token has been revoked")):
+        return CodexAccountError("Codex 账号授权已失效，请重新授权当前绑定的账号", "codex_auth_required")
+    if "401" in message or "unauthorized" in message or is_expired_token(message):
+        return CodexAccountError("Codex 官方接口未接受当前授权，请检查账号登录状态", "codex_auth_required",
+                                 refreshable=True)
     if any(value in message for value in ("error sending request", "connection refused", "dns error", "timed out")):
         return CodexAccountError("Codex 连接官方服务失败，请检查部署主机的网络或代理后刷新；无需重新授权", "codex_network_error")
-    if any(value in message for value in ("401", "unauthorized", "refresh_token_reused", "refresh_token_expired", "invalid_grant")):
-        return CodexAccountError("Codex 账号授权已失效，请重新授权当前绑定的账号", "codex_auth_required")
     return CodexAccountError("Codex 账号接口暂时读取失败，请稍后刷新，暂不需要重新授权", "codex_rpc_error")
 
 
@@ -136,11 +134,14 @@ class CodexAccount:
         self.expected_email = expected_email.strip().casefold()
         self.process = None
         self.reader = None
+        self.proxy_environment = None
         self.counter = 0
         self.pending = {}
         self.start_lock = asyncio.Lock()
         self.write_lock = asyncio.Lock()
         self.operation_lock = asyncio.Lock()
+        self.usage_task = None
+        self.usage_waiters = 0
         self.cache = {"status": "disconnected", "reset_credits": None, "windows": [], "updated_at": 0}
         self.login = None
         self.next_refresh_at = 0
@@ -164,26 +165,33 @@ class CodexAccount:
         # An explicit device-code login opts this profile in. Never start a
         # process for a subscription that has not connected quota metadata.
         if (self.login and self.login.get("status") == "pending"
-                or not (self.directory / "auth.json").is_file()
-                or time.time() < self.next_refresh_at or self.operation_lock.locked()):
+                or not (self.directory / "auth.json").is_file()):
+            self.next_refresh_at = 0
+            return
+        if time.time() < self.next_refresh_at:
+            return
+        if self.operation_lock.locked():
+            self.next_refresh_at = time.time() + 60
             return
         self.next_refresh_at = time.time() + USAGE_INTERVAL
         try:
             await self.refresh()
-        except (ChatGPTAuthError, OSError) as exc:
-            self.failures += 1
-            self.next_refresh_at = time.time() + min(14400, USAGE_INTERVAL * 2 ** min(self.failures, 4))
-            self._usage_failed(exc)
+        except (ChatGPTAuthError, OSError):
+            return  # The read scheduled its next attempt.
 
     async def start(self):
         async with self.start_lock:
+            environment = await asyncio.to_thread(codex_environment, self.directory, account_metadata=True)
+            proxy_environment = {k: v for k, v in environment.items()
+                                 if k.lower() in {"http_proxy", "https_proxy", "all_proxy", "no_proxy"}}
             if (self.process and self.process.returncode is None
                     and self.reader and not self.reader.done()):
-                return
+                if (proxy_environment == self.proxy_environment or self.pending
+                        or self.login and self.login.get("status") == "pending"):
+                    return
             if self.process or self.reader:
                 await self.close()
             _private_directory(self.directory)
-            environment = codex_environment(self.directory, account_metadata=True)
             executable = await asyncio.to_thread(codex_executable)
             self.process = await asyncio.create_subprocess_exec(
                 executable, "app-server", "--listen", "stdio://",
@@ -192,6 +200,7 @@ class CodexAccount:
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL, cwd=self.directory, env=environment,
                 **({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}))
+            self.proxy_environment = proxy_environment
             self.reader = asyncio.create_task(self._read())
             try:
                 await self.rpc("initialize", {"clientInfo": {"name": "ModelHarbor", "title": "ModelHarbor", "version": __version__},
@@ -248,10 +257,10 @@ class CodexAccount:
         finally:
             for future in list(self.pending.values()):
                 if not future.done():
-                    future.set_exception(ChatGPTAuthError("Codex 账号连接已关闭"))
+                    future.set_exception(CodexAccountError("Codex 账号连接已关闭，请稍后刷新", "codex_connection_error"))
 
-    async def _account(self):
-        response = await self.rpc("account/read", {"refreshToken": False})
+    async def _account(self, *, refresh_token=False):
+        response = await self.rpc("account/read", {"refreshToken": refresh_token})
         account = response.get("account") or {}
         if account.get("type") != "chatgpt" or not isinstance(account.get("email"), str) or not account["email"].strip():
             raise ChatGPTAuthError("请先绑定 Codex 账号")
@@ -325,39 +334,65 @@ class CodexAccount:
             await self.close()
 
     async def refresh(self):
-        # CLI text generation owns this lock for its entire stream. A quota read
-        # must not wait behind it indefinitely or terminate the active request.
+        if self.usage_task is None:
+            self.usage_task = asyncio.create_task(self._read_usage())
+        self.usage_waiters += 1
+        try:
+            return await asyncio.shield(self.usage_task)
+        finally:
+            self.usage_waiters -= 1
+            if self.usage_waiters == 0:
+                self.usage_task.cancel()
+                self.usage_task = None
+
+    async def _read_usage(self):
+        if self.login and self.login.get("status") == "failed":
+            return self.login
+        if time.time() - max(self.cache.get("checked_at", 0), self.cache.get("failed_at", 0)) < 60:
+            return self.view()
+        # CLI generation owns this lock for its stream. Readers share one short wait.
         try:
             await asyncio.wait_for(self.operation_lock.acquire(), USAGE_LOCK_TIMEOUT)
         except TimeoutError as exc:
+            self.next_refresh_at = time.time() + 60
             raise CodexAccountError("此 Codex 账号正在处理其他操作，请稍后刷新用量", "codex_account_busy") from exc
         try:
-            if self.login and self.login.get("status") == "failed":
-                return self.login
-            if time.time() - max(self.cache.get("checked_at", 0), self.cache.get("failed_at", 0)) < 60:
-                return self.view()
             try:
                 async with asyncio.timeout(USAGE_TIMEOUT):
                     return await self._refresh_usage()
             except TimeoutError as exc:
                 await self.close()
                 error = CodexAccountError("读取 Codex 用量超时，请检查部署主机的网络或代理后刷新；无需重新授权", "codex_usage_timeout")
-                self._usage_failed(error)
                 raise error from exc
-            except (ChatGPTAuthError, OSError) as exc:
-                self._usage_failed(exc)
-                raise
+        except (ChatGPTAuthError, OSError) as exc:
+            self._usage_failed(exc)
+            raise
         finally:
             self.operation_lock.release()
 
     def _usage_failed(self, error):
-        self.cache.update(status="error", failed_at=time.time(),
+        self.failures += 1
+        code = getattr(error, "code", "codex_usage_error")
+        now = time.time()
+        if code in TRANSIENT_USAGE_ERRORS:
+            delay = min(USAGE_INTERVAL, 60 * 2 ** min(self.failures - 1, 4))
+        else:
+            delay = min(14400, USAGE_INTERVAL * 2 ** min(self.failures, 4))
+        self.next_refresh_at = now + delay
+        self.cache.update(status="error", failed_at=now,
                           error=str(error) if isinstance(error, ChatGPTAuthError) else "读取 Codex 用量失败，请检查本机 CLI 和网络后刷新",
-                          error_code=getattr(error, "code", "codex_usage_error"))
+                          error_code=code)
 
     async def _refresh_usage(self):
-        account = await self._account()
-        result = await self.rpc("account/rateLimits/read")
+        try:
+            account = await self._account()
+            result = await self.rpc("account/rateLimits/read")
+        except CodexAccountError as exc:
+            if not exc.refreshable:
+                raise
+            # The official CLI owns token rotation. Retry only the metadata read.
+            account = await self._account(refresh_token=True)
+            result = await self.rpc("account/rateLimits/read")
         buckets = result.get("rateLimitsByLimitId") or {"codex": result.get("rateLimits") or {}}
         windows, limits = [], []
         for name, bucket in buckets.items():

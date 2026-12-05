@@ -126,6 +126,24 @@ def _is_quota_error(status_code: int, lowered: str) -> bool:
     return False
 
 
+def is_expired_token(message: str, code: str = "") -> bool:
+    text = message.casefold()
+    return code in {"token_expired", "expired_token", "access_token_expired", "refresh_token_expired"} or any(
+        marker in text for marker in ("token has expired", "token is expired", "token expired",
+                                      "expired token", "token has been expired", "令牌已过期",
+                                      "token 已过期", "token已过期"))
+
+
+def is_short_rate_limit(message: str) -> bool:
+    text = message.casefold()
+    if any(term in text for term in ("insufficient_quota", "insufficient balance", "payment required",
+                                     "billing", "daily limit", "daily quota", "余额不足", "每日额度")):
+        return False
+    return any(term in text for term in ("concurrency", "concurrent", "per minute", "per second",
+                                         "requests/min", "tokens/min", "rpm", "tpm",
+                                         "too many requests", "并发", "每分钟", "每秒"))
+
+
 def classify_error(station: str, status_code: int, payload: bytes | str = "") -> UpstreamError:
     """根据状态码 + 响应体判断错误类型。"""
     message = _extract_message(payload)
@@ -162,6 +180,15 @@ def classify_error(station: str, status_code: int, payload: bytes | str = "") ->
         invalid_body = code == "subscription_sharing_unsupported_capability"
         return UpstreamError(station, status_code, f"{message} ({code})", retryable=not invalid_body,
                              quota=quota, deterministic=not transient, code=code)
+    if status_code in (401, 403) and is_expired_token(message, code if isinstance(code, str) else ""):
+        return UpstreamError(station, status_code, message, deterministic=True, code="token_expired")
+    if status_code in (200, 429) or 500 <= status_code < 600:
+        if code == "insufficient_quota":
+            return UpstreamError(station, status_code, message, quota=True, deterministic=True, code=code)
+        rate_code = code in ("rate_limit_exceeded", "rate_limit_error", "concurrency_limit_exceeded", "too_many_requests")
+        rate_message = status_code in (200, 429) and is_short_rate_limit(message)
+        if rate_code or rate_message:
+            return UpstreamError(station, 429, message)
     quota = _is_quota_error(status_code, lowered)
     if quota:
         # Funding/entitlement cannot recover through immediate retries. Other

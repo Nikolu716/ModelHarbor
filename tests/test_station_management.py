@@ -175,7 +175,7 @@ class StationManagementTests(unittest.TestCase):
             source_model="requested-model", source_ips=[], target_models=["configured-model"])], self.registry)
         visual = VisualTestStore(self.tempdir.name)
         visual.save_result(st, dict(id="preview-1", station="alpha", model="configured-model", created_at=time.time(),
-            ok=True, kind="svg", latency_ms=50, usage=None, http_status=200, artifact="<svg></svg>"))
+            ok=True, kind="svg", latency_ms=50, usage=None, http_status=200, artifact='<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10"/></svg>'))
         visual.save_schedule("alpha", dict(enabled=False, settings=None, interval_seconds=3600))
         fp = self.registry.juice_registry.get("alpha", "configured-model")
         fp.updated_at = time.time()
@@ -206,7 +206,7 @@ class StationManagementTests(unittest.TestCase):
         self.assertNotIn("alpha", reloaded._runtime)
         self.assertEqual(self.store.load()[0].name, "My ChatGPT")
         self.assertEqual(visual.result(st)["station"], "My ChatGPT")
-        self.assertEqual(visual.result(st)["artifact"], "<svg></svg>")
+        self.assertEqual(visual.result(st)["artifact"], '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10"/></svg>')
         self.assertIn("My ChatGPT", visual.schedules())
         juice = JuiceRegistry(persist_path=self.registry.juice_registry.persist_path)
         self.assertEqual(juice.get("My ChatGPT", "configured-model").samples, 4)

@@ -19,7 +19,7 @@ import httpx
 
 from .config import GatewayConfig, StationConfig
 from . import juice
-from .errors import UpstreamError
+from .errors import UpstreamError, is_expired_token, is_short_rate_limit
 from .codex_limits import native_usage_error, metadata_wait, RETRY_INTERVAL, MAX_RETRY_INTERVAL
 from .http_cleanup import close_resource, protect_response
 from . import scoring
@@ -47,6 +47,7 @@ class StationState:
     # 健康状态
     status: str = STATUS_UP
     consecutive_failures: int = 0
+    breaker_revision: int = 0
     down_since: float = 0.0
     breaker_reason: str = ""
     breaker_source: str = ""
@@ -208,6 +209,14 @@ class StationState:
                 setattr(self, name, value)
         if self.status not in (STATUS_UP, STATUS_DOWN, STATUS_COOLING):
             self.status = STATUS_UP
+        migrated_quota = False
+        if self.quota_exhausted and not self.quota_code:
+            # Correct only identifiable legacy false positives. Preserve Retry-After.
+            status, _, detail = self.quota_error.removeprefix(f"[{self.cfg.name}] HTTP ").partition(": ")
+            if (status in ("401", "403") and is_expired_token(detail)
+                    or status == "429" and is_short_rate_limit(detail)):
+                self._clear_quota()
+                migrated_quota = True
         self.calls = max(int(self.calls), int(self.failures))
         # Historical totals remain, but stale performance samples should not bias routing forever.
         saved_at = data.get('saved_at', 0)
@@ -243,6 +252,8 @@ class StationState:
             self.quota_resume_at = min(self.quota_resume_at,
                                        max(self.quota_recovery_at + 60, self.rate_limit_until))
         self._update_score()
+        if migrated_quota:
+            self._persist_state()
 
     def _persist_state(self):
         if self.persist_state:
@@ -377,6 +388,7 @@ class StationState:
         }
 
     def recover_health(self) -> None:
+        self.breaker_revision += 1
         self.consecutive_failures = 0
         self.status = STATUS_UP
         self.down_since = 0.0
@@ -384,7 +396,12 @@ class StationState:
         self.breaker_status_code = 0
 
     def mark_transient_failure(self, err: UpstreamError, gateway: GatewayConfig,
-                               *, source: str = "request") -> None:
+                               *, source: str = "request", revision: int | None = None) -> bool:
+        # All requests admitted before the first failure are one observation
+        # for the circuit. Each request still has its own log and statistics.
+        if revision is not None and revision != self.breaker_revision:
+            return False
+        self.breaker_revision += 1
         self.consecutive_failures += 1
         self.breaker_reason = str(err)
         self.breaker_source = source
@@ -396,6 +413,7 @@ class StationState:
             self.down_since = now
         self._update_score()
         self._persist_state()
+        return True
 
     @property
     def accepts_any_model(self) -> bool:
@@ -620,8 +638,7 @@ class StationState:
         self._update_score()
         self._persist_state()
 
-    def reset_quota(self) -> None:
-        """清除配额耗尽状态（探测确认有额度，或管理员强制重置）。"""
+    def _clear_quota(self) -> None:
         self.quota_exhausted = False
         self.quota_error = ""
         self.quota_at = 0.0
@@ -635,6 +652,10 @@ class StationState:
         self.quota_recovery_at = self.quota_recovery_finished_at = 0.0
         self.quota_recovery_outcome = self.quota_recovery_error = ""
         self.last_probe_quota = False
+
+    def reset_quota(self) -> None:
+        """清除配额耗尽状态（探测确认有额度，或管理员强制重置）。"""
+        self._clear_quota()
         self.rate_limit_until = 0.0
         self.rate_limit_reason = self.rate_limit_source = self.rate_limit_wait_source = ""
         self.recover_health()
@@ -649,15 +670,21 @@ class OriginLimiter:
     key: str
     limit: int
     semaphore: asyncio.Semaphore = field(init=False)
-    recovery_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     active: int = 0
-    failure_streak: int = 0
-    last_failure_at: float = 0.0
+    recovery_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    failures: dict[str, list[float]] = field(default_factory=dict, repr=False)
     cooldown_until: float = 0.0
     recovery_required: bool = False
 
     def __post_init__(self) -> None:
         self.semaphore = asyncio.Semaphore(self.limit)
+
+    @property
+    def failure_streak(self) -> int:
+        return sum(len(times) for times in self.failures.values())
+
+    def covers(self, station: StationState) -> bool:
+        return not self.failures or station.connection_signature() in self.failures
 
 
 class Registry:
@@ -894,13 +921,13 @@ class Registry:
     def bind_statistics(self, eventlog):
         self.eventlog = eventlog
         for st in self.states.values():
+            st.persist_state = eventlog.save_runtime
             st.restore_durable(eventlog._runtime.get(st.cfg.name))
             # Recover counters from old JSON when that version did not persist station runtime.
             if st.cfg.name not in eventlog._runtime:
                 rows = [day.get(st.cfg.name, {}) for day in eventlog.daily.values() if isinstance(day, dict)]
                 st.calls = sum(int(row.get('calls', 0)) for row in rows if isinstance(row, dict))
                 st.failures = sum(int(row.get('failures', 0)) for row in rows if isinstance(row, dict))
-            st.persist_state = eventlog.save_runtime
             st._update_score()
 
     # ---------- 动态站点管理（运行时增删改，无需重启） ----------
@@ -918,6 +945,7 @@ class Registry:
         """更新站点配置；base_url/key/并发等变化时重建客户端与信号量。"""
         st = self.states[name]
         previous_signature = st.connection_signature()
+        previous_origin = self.ensure_origin_limiter(st)
         connection_changed = any(k in changes and changes[k] != getattr(st.cfg, k)
                                  for k in ("base_url", "api_key", "provider", "opencode_plan", "chatgpt_account", "chatgpt_mode"))
         st.cfg = dataclasses.replace(st.cfg, **changes)
@@ -930,13 +958,15 @@ class Registry:
             st.go_usage_status, st.go_usage_error = "pending", ""
             st.go_usage_updated_at = st.go_usage_checked_at = st.go_usage_next_at = st.go_usage_retry_at = 0.0
             st.go_usage_failures = 0
-        if connection_changed and st.quota_exhausted:
-            # A rejection from the previous credentials/billing endpoint is not evidence
-            # that the replacement connection has exhausted its quota.
+        if connection_changed:
+            st.recovery_inflight = False
+            st.recovery_attempt_at = 0.0
             st.reset_quota()
         if "enabled" in changes:
             st.enabled = st.cfg.enabled
             st._update_score()
+        if previous_signature != st.connection_signature() or "enabled" in changes:
+            self._prune_origin_evidence(previous_origin)
         if any(k in changes for k in (
                 "base_url", "api_key", "headers", "probe_models", "provider", "opencode_plan", "chatgpt_account", "chatgpt_mode")):
             st.probed_models.clear()
@@ -964,8 +994,10 @@ class Registry:
     def remove_station(self, name: str) -> None:
         """删除站点并异步关闭其连接池。"""
         st = self.states.pop(name, None)
-        if st is not None and st.client is not None:
-            self.reset_client(st)
+        if st is not None:
+            self._prune_origin_evidence(self.ensure_origin_limiter(st))
+            if st.client is not None:
+                self.reset_client(st)
 
     # ---------- HTTP 客户端 ----------
     def ensure_client(self, state: StationState) -> httpx.AsyncClient:
@@ -1062,33 +1094,51 @@ class Registry:
             limiter.semaphore = asyncio.Semaphore(limiter.limit)
         return limiter
 
-    def note_origin_failure(self, state: StationState, err: UpstreamError) -> None:
-        """Aggregate transient provider failures across all keys for one origin."""
-        if (not getattr(err, "retryable", False)
-                or getattr(err, "deterministic", False)
-                or getattr(err, "quota", False)
-                or getattr(err, "status_code", 0) == 429):
+    def _prune_origin_evidence(self, limiter: OriginLimiter) -> None:
+        if not limiter.failures:
+            return
+        active = {st.connection_signature(): st.cfg.chatgpt_account or st.cfg.api_key
+                  for st in self.states.values() if st.enabled and st.cfg.origin_key == limiter.key}
+        limiter.failures = {signature: times for signature, times in limiter.failures.items() if signature in active}
+        if len({active[signature] for signature in limiter.failures}) < 2:
+            limiter.cooldown_until = 0.0
+            limiter.recovery_required = False
+
+    def note_origin_failure(self, state: StationState, err: UpstreamError, *, recovery_trial=False) -> None:
+        """Require corroboration from every enabled connection at this origin."""
+        if (not err.retryable or err.deterministic or err.quota
+                or not (err.status_code in (0, 408) or 500 <= err.status_code < 600)
+                or not state.enabled or self.get(state.cfg.name) is not state):
             return
         limiter = self.ensure_origin_limiter(state)
         now = time.time()
-        if (limiter.last_failure_at
-                and now - limiter.last_failure_at > max(1.0, self.gateway.cool_down)):
-            limiter.failure_streak = 0
-        limiter.failure_streak += 1
-        limiter.last_failure_at = now
-        if limiter.failure_streak >= self.gateway.fail_threshold:
+        window = max(1.0, self.gateway.cool_down)
+        if limiter.recovery_required:
+            if recovery_trial and limiter.covers(state):
+                limiter.cooldown_until = now + window
+            return
+        peers = [st for st in self.states.values() if st.enabled and st.cfg.origin_key == limiter.key]
+        connections = {st.connection_signature() for st in peers}
+        key = state.connection_signature()
+        limiter.failures = {key: [ts for ts in times if now - ts <= window]
+                            for key, times in limiter.failures.items()
+                            if key in connections and now - times[-1] <= window}
+        observations = limiter.failures.setdefault(key, [])
+        observations.append(now)
+        if len(observations) > max(1, math.ceil(self.gateway.fail_threshold)):
+            observations.pop(0)
+        credentials = {st.cfg.chatgpt_account or st.cfg.api_key for st in peers}
+        if (len(credentials) >= 2 and connections == limiter.failures.keys()
+                and all(len(times) >= self.gateway.fail_threshold
+                        for times in limiter.failures.values())):
             limiter.recovery_required = True
-            limiter.cooldown_until = max(
-                limiter.cooldown_until, now + max(1.0, self.gateway.cool_down))
+            limiter.cooldown_until = now + window
 
     def note_origin_success(self, state: StationState, *, limiter: OriginLimiter | None = None) -> None:
-        """Close a shared breaker only after a real response succeeds."""
         limiter = limiter or self.ensure_origin_limiter(state)
-        if limiter.recovery_required:
-            limiter.recovery_required = False
-            limiter.cooldown_until = 0.0
-        limiter.failure_streak = 0
-        limiter.last_failure_at = 0.0
+        limiter.failures.clear()
+        limiter.cooldown_until = 0.0
+        limiter.recovery_required = False
 
     async def close_clients(self) -> None:
         retired = list(self._retired_clients.items())

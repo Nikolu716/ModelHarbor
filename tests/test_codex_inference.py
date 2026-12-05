@@ -22,6 +22,8 @@ from app.stats import EventLog
 from app.visual_tests import VisualTestRunner, VisualTestStore
 from app.wire import UnsupportedWireRequest
 
+SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10"/></svg>'
+
 
 class FakeProcess:
     def __init__(self, events, *, eof=True):
@@ -61,7 +63,7 @@ class CodexCLIProviderTests(unittest.IsolatedAsyncioTestCase):
                 {"id": "hidden", "hidden": True}]}))
         self.accounts = SimpleNamespace(codex_account=Mock(return_value=self.bridge))
         self.events = [{"type": "thread.started", "thread_id": "test"},
-            {"type": "item.completed", "item": {"type": "agent_message", "text": "<svg></svg>"}},
+            {"type": "item.completed", "item": {"type": "agent_message", "text": SVG}},
             {"type": "turn.completed", "usage": {"input_tokens": 20, "output_tokens": 5, "cached_input_tokens": 10}}]
         self.process = FakeProcess(self.events)
         self.spawned = []
@@ -102,7 +104,7 @@ class CodexCLIProviderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["model"], "native-model")
         self.assertEqual(result["usage"]["total_tokens"], 25)
         self.assertEqual(result["usage"]["input_tokens_details"]["cached_tokens"], 10)
-        self.assertEqual(result["output"][0]["content"][0]["text"], "<svg></svg>")
+        self.assertEqual(result["output"][0]["content"][0]["text"], SVG)
         args, kwargs = self.spawned[0]
         self.assertIn("--ephemeral", args)
         self.assertIn("--ignore-user-config", args)
@@ -191,7 +193,7 @@ class CodexCLIProviderTests(unittest.IsolatedAsyncioTestCase):
                     return False
             result = await OpenAIProxy(registry, gateway, EventLog(self.temp.name))._dispatch(Request(), "/responses")
             self.assertEqual(result.status_code, 200)
-            self.assertEqual(json.loads(result.body)["output"][0]["content"][0]["text"], "<svg></svg>")
+            self.assertEqual(json.loads(result.body)["output"][0]["content"][0]["text"], SVG)
             self.process = FakeProcess(self.events)
             runner = VisualTestRunner(registry, gateway, VisualTestStore(self.temp.name))
             result = await runner.run(station, {"model": "native-model", "prompt": "Draw SVG"}, None)

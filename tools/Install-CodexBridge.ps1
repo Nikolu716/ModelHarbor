@@ -60,7 +60,9 @@ if ($installedSignature.Status -ne 'Valid' -or $installedPublisher -notin @('Ope
 $serviceKey = 'HKLM:\SYSTEM\CurrentControlSet\Services\' + $ServiceName + '\Parameters'
 if (Test-Path -LiteralPath $serviceKey) {
     $existing = @((Get-ItemProperty -LiteralPath $serviceKey -Name AppEnvironmentExtra -ErrorAction SilentlyContinue).AppEnvironmentExtra)
-    $updated = @($existing | Where-Object { $_ -and $_ -notlike 'MODELHARBOR_CODEX_PATH=*' })
+    $updated = @($existing | Where-Object {
+        $_ -and $_ -notlike 'MODELHARBOR_CODEX_PATH=*' -and $_ -notlike 'MODELHARBOR_CODEX_PROXY=*'
+    })
     $updated += 'MODELHARBOR_CODEX_PATH=' + $destination
     New-ItemProperty -LiteralPath $serviceKey -Name AppEnvironmentExtra -PropertyType MultiString -Value $updated -Force | Out-Null
 }

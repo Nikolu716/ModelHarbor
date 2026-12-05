@@ -42,6 +42,10 @@
 .visual-template-actions { display:flex; flex-wrap:wrap; align-items:center; gap:10px; margin-top:9px; min-height:16px; font-size:10px; color:var(--muted); }
 .visual-template-actions .policy-link { font-size:10px; }
 .visual-run-options { display:grid; grid-template-columns:minmax(0,1fr) 110px; gap:12px; margin-top:20px; }
+.visual-task-contract { margin-top:14px; padding:12px; border:1px solid var(--line); border-radius:9px; background:var(--surface-raised); }
+.visual-task-contract strong { font-size:12px; color:var(--text-soft); }
+.visual-task-contract pre { margin:8px 0 0; white-space:pre-wrap; overflow-wrap:anywhere; color:var(--muted); font:11px/1.7 system-ui,sans-serif; }
+.visual-retry-option { display:flex; flex-direction:row; align-items:center; gap:8px; margin-top:14px; font-size:11px; color:var(--text-soft); }
 .visual-compatibility { margin:16px 0 12px; font-size:11px; }
 .visual-compatibility summary { cursor:pointer; color:var(--text-soft); }
 .visual-compatibility label { margin-top:12px; }

@@ -97,8 +97,14 @@ class HealthMonitor:
                      for s in self.registry.states.values() if s.enabled]
         if any(s.enabled and s.cfg.provider == "opencode" and s.cfg.opencode_plan == "go" for s in self.registry.states.values()):
             intervals.append(GO_USAGE_INTERVAL)
-        if any(s.enabled and s.cfg.provider == "chatgpt" for s in self.registry.states.values()):
-            intervals.append(900)
+        for station in self.registry.states.values():
+            if station.enabled and station.cfg.provider == "chatgpt":
+                bridge = self.registry.chatgpt.codex.get(station.cfg.chatgpt_account)
+                if bridge and bridge.next_refresh_at:
+                    delay = bridge.next_refresh_at - time.time()
+                    intervals.append(max(1, min(900, delay)))
+                else:
+                    intervals.append(900)
         return min(intervals) if intervals else max(
             MODEL_REFRESH_MIN_INTERVAL, self.gateway.probe_interval)
 
@@ -521,7 +527,7 @@ class HealthMonitor:
             st.last_probe_ok = False
             st.last_probe_error = str(err)
             st.last_probe_quota = bool(err.quota)
-            if resp.status_code == 429 and not err.quota:
+            if err.status_code == 429 and not err.quota:
                 st.mark_rate_limited(max(
                     self.gateway.rate_limit_cooldown,
                     _retry_after_seconds(resp.headers.get("retry-after")),
@@ -529,10 +535,12 @@ class HealthMonitor:
                     wait_source="upstream" if _retry_after_seconds(resp.headers.get("retry-after")) > self.gateway.rate_limit_cooldown else "gateway")
             if err.quota:
                 return "quota", latency, err
-            if resp.status_code >= 500:
+            if err.status_code >= 500:
                 return "server_error", latency, err
             return "client_error", latency, err
         except (httpx.TimeoutException, httpx.TransportError) as e:
+            if st.cfg is not probe_config or not st.enabled:
+                return "skip", None, UpstreamError(st.cfg.name, 0, "已忽略旧配置的生成测试结果")
             if isinstance(e, httpx.PoolTimeout):
                 self.registry.reset_client(st, expected_client=client)
                 err = UpstreamError(
@@ -549,6 +557,8 @@ class HealthMonitor:
             st.last_probe_quota = False
             return "server_error", None, err
         except Exception as e:  # noqa: BLE001
+            if st.cfg is not probe_config or not st.enabled:
+                return "skip", None, UpstreamError(st.cfg.name, 0, "已忽略旧配置的生成测试结果")
             err = UpstreamError(st.cfg.name, 0, f"真实链路探测异常: {e}")
             st.last_probe_ok = False
             st.last_probe_error = str(err)
@@ -568,6 +578,7 @@ class HealthMonitor:
             return
         if not st.selected_probe_model:
             return
+        revision = st.breaker_revision
         status, latency, err = await self._generation_probe(st)
         if status == "skip":
             return
@@ -582,11 +593,12 @@ class HealthMonitor:
                 f"探测发现配额问题: {err.message[:120]}（将自动探测直到额度恢复）")
             return
         if status == "server_error":
-            self._mark_failure(st, err, source="generation_probe")
+            self._mark_failure(st, err, source="generation_probe", revision=revision)
 
     async def test_generation(self, st: StationState) -> dict:
         """Explicit one-shot test; does not enable background generation."""
         model = st.selected_probe_model
+        revision = st.breaker_revision
         status, latency, err = await self._generation_probe(st)
         if status == "ok":
             st.reset_quota()
@@ -595,7 +607,7 @@ class HealthMonitor:
         elif status == "quota" and err:
             st.mark_quota_exhausted(err, source="chat")
         elif status == "server_error":
-            self._mark_failure(st, err, source="generation_probe")
+            self._mark_failure(st, err, source="generation_probe", revision=revision)
         return {"name": st.cfg.name, "model": model, "ok": status == "ok",
                 "skipped": status == "skip", "error": err.message if err else "",
                 "latency_ms": round(latency * 1000, 1) if latency is not None else None}
@@ -614,6 +626,7 @@ class HealthMonitor:
         path = st.cfg.probe_path if st.cfg.probe_path.startswith("/") else "/" + st.cfg.probe_path
         url = st.cfg.models_url if path == "/models" else st.cfg.api_base + path
         headers = inference_headers(st.cfg, catalog=True)
+        cfg, revision = st.cfg, st.breaker_revision
         t0 = time.perf_counter()
         st.last_probe_at = time.time()
         st.last_probe_kind = "connection"
@@ -624,6 +637,8 @@ class HealthMonitor:
                 timeout=httpx.Timeout(connect=self.gateway.connect_timeout,
                                       read=10.0, write=10.0, pool=10.0),
             )
+            if st.cfg is not cfg or not st.enabled:
+                return
             latency = time.perf_counter() - t0
             if resp.status_code < 400:
                 st.last_probe_ok = True
@@ -645,15 +660,17 @@ class HealthMonitor:
                     await self.notifier.send(
                         "station_quota", st.cfg.name,
                         f"探测发现配额问题: {err.message[:120]}（将自动探测直到额度恢复）")
-                elif resp.status_code == 429:
+                elif err.status_code == 429:
                     st.mark_rate_limited(max(
                         self.gateway.rate_limit_cooldown,
                         _retry_after_seconds(resp.headers.get("retry-after")),
                     ), reason=str(err), source="connection_probe",
                         wait_source="upstream" if _retry_after_seconds(resp.headers.get("retry-after")) > self.gateway.rate_limit_cooldown else "gateway")
-                elif resp.status_code == 408 or resp.status_code >= 500:
-                    self._mark_failure(st, err)
+                elif err.status_code == 408 or err.status_code >= 500:
+                    self._mark_failure(st, err, revision=revision)
         except (httpx.TimeoutException, httpx.TransportError) as e:
+            if st.cfg is not cfg or not st.enabled:
+                return
             st.last_probe_latency = None
             st.last_probe_quota = False
             if isinstance(e, httpx.PoolTimeout):
@@ -663,20 +680,22 @@ class HealthMonitor:
                 return
             st.last_probe_ok = False
             st.last_probe_error = f"探测失败: {type(e).__name__}"
-            self._mark_failure(st)
+            self._mark_failure(st, revision=revision)
         except Exception as e:  # noqa: BLE001 保证探测健壮
+            if st.cfg is not cfg or not st.enabled:
+                return
             st.last_probe_ok = False
             st.last_probe_latency = None
             st.last_probe_error = f"探测异常: {e}"
             st.last_probe_quota = False
-            self._mark_failure(st)
+            self._mark_failure(st, revision=revision)
 
     def _mark_failure(self, st: StationState, err: UpstreamError | None = None,
-                      *, source: str = "connection_probe") -> None:
+                      *, source: str = "connection_probe", revision: int | None = None) -> None:
         st._record_history(False)  # 探测失败 → 热力图红格
         st.mark_transient_failure(
             err or UpstreamError(st.cfg.name, 0, st.last_probe_error or "连接检查失败"),
-            self.gateway, source=source)
+            self.gateway, source=source, revision=revision)
 
     async def discover_models(self, st: StationState, *, manual: bool = False) -> None:
         """Read key-visible metadata only. No generation, endpoint guessing or fan-out.
@@ -752,7 +771,7 @@ class HealthMonitor:
             except ChatGPTAuthError as e:
                 # CLI connection failures also inherit ValueError. Only a confirmed
                 # auth failure should pause retries; never publish raw CLI details.
-                if getattr(e, "code", None) == "codex_auth_required":
+                if getattr(e, "code", None) == "codex_auth_required" and not getattr(e, "refreshable", False):
                     status, error = "auth_error", "Codex 账号鉴权失败，请重新授权；自动刷新已暂停"
                 else:
                     status, error = "error", "账号服务请求失败，已保留上次列表，稍后重试"

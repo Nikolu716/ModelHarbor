@@ -131,13 +131,14 @@ class ModelDiscoveryTests(unittest.IsolatedAsyncioTestCase):
     async def test_cli_catalog_failures_retry_only_when_transient(self):
         self.st.cfg = dataclasses.replace(self.st.cfg, provider='chatgpt', chatgpt_mode='codex_cli')
         success = httpx.Response(200, json={'models': [{'visibility': 'list', 'slug': 'new'}]})
-        for code, transient in [('codex_workspace_timeout', True), ('codex_network_error', True),
-                                ('codex_rpc_error', True), ('codex_auth_required', False)]:
-            with self.subTest(code=code):
+        for code, transient, refreshable in [('codex_workspace_timeout', True, False), ('codex_network_error', True, False),
+                                             ('codex_rpc_error', True, False), ('codex_auth_required', False, False),
+                                             ('codex_auth_required', True, True)]:
+            with self.subTest(code=code, refreshable=refreshable):
                 self.expire()
                 self.st.probed_models = {'cached'}
                 with patch.object(self.st.client, 'get', new_callable=AsyncMock) as get:
-                    get.side_effect = [CodexAccountError('Bearer secret-marker', code), success]
+                    get.side_effect = [CodexAccountError('Bearer secret-marker', code, refreshable=refreshable), success]
                     await self.monitor.discover_models(self.st)
                     self.assertEqual(self.st.models_discovery_status, 'error' if transient else 'auth_error')
                     self.assertEqual(self.st.probed_models, {'cached'})

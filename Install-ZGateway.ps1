@@ -182,6 +182,20 @@ if ($existingService) {
 & $nssm set $ServiceName DisplayName "ModelHarbor" | Out-Null
 & $nssm set $ServiceName Description "ModelHarbor OpenAI-compatible multi-upstream gateway" | Out-Null
 
+$serviceParameters = "HKLM:\SYSTEM\CurrentControlSet\Services\$ServiceName\Parameters"
+if (Test-Path -LiteralPath $serviceParameters) {
+    $serviceEnvironment = (Get-ItemProperty -LiteralPath $serviceParameters -Name AppEnvironmentExtra -ErrorAction SilentlyContinue).AppEnvironmentExtra
+    if ($serviceEnvironment -like "MODELHARBOR_CODEX_PROXY=*") {
+        $automaticEnvironment = @($serviceEnvironment | Where-Object { $_ -notlike "MODELHARBOR_CODEX_PROXY=*" })
+        if ($automaticEnvironment.Count) {
+            New-ItemProperty -LiteralPath $serviceParameters -Name AppEnvironmentExtra -PropertyType MultiString -Value $automaticEnvironment -Force | Out-Null
+        } else {
+            Remove-ItemProperty -LiteralPath $serviceParameters -Name AppEnvironmentExtra
+        }
+        Write-Host "Removed the retired Codex proxy pin. ModelHarbor will follow the Windows service network settings."
+    }
+}
+
 Write-Host "Registering five-minute watchdog task."
 & schtasks.exe /Create /TN $WatchdogTask /TR ('"' + $watchdog + '"') /SC MINUTE /MO 5 /RU SYSTEM /RL HIGHEST /F | Out-Null
 if ($LASTEXITCODE -ne 0) { Fail "Could not register the watchdog task." }

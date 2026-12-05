@@ -268,7 +268,9 @@ class ChatGPTProviderTests(unittest.IsolatedAsyncioTestCase):
         self.calls.clear()
         visual = VisualTestStore(self.temp.name)
         runner = VisualTestRunner(self.registry, self.gateway, visual)
-        result = await runner.run(self.station, {"model": "gpt-test", "max_output_tokens": 99999, "reasoning_effort": "high"}, None)
+        result = await runner.run(self.station, {"model": "gpt-test", "template_id": "draft",
+            "prompt": "Reply with only OK.", "expected_format": "text",
+            "max_output_tokens": 99999, "reasoning_effort": "high"}, None)
         self.assertTrue(result["ok"], result["error"])
         self.assertIsNone(result["max_output_tokens"])
         self.assertEqual(len(self.calls), 1)

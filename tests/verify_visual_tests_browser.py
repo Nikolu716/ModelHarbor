@@ -160,6 +160,19 @@ with tempfile.TemporaryDirectory() as directory:
             page.wait_for_function('!document.querySelector("#visualTestRun").disabled')
             assert page.locator('#visualTestModel').input_value() == 'first-model'
             assert not page.locator('#visualScheduleEnabled').is_checked()
+            assert page.locator('#visualTaskContract').is_visible()
+            assert page.locator('#visualTestPrompt').is_hidden()
+            assert page.locator('#visualTestSubject').input_value()
+            assert page.locator('#visualExpectedFormat').input_value() == 'svg'
+            assert page.locator('#visualExpectedFormat').is_disabled()
+            page.locator('#visualTestTemplate').select_option('pelican-html')
+            assert page.locator('#visualExpectedFormat').input_value() == 'html'
+            assert 'HTML' in page.locator('#visualTaskInstruction').inner_text()
+            page.locator('#visualTestTemplate').select_option('pelican-text')
+            assert page.locator('#visualExpectedFormat').input_value() == 'text'
+            assert 'plain-text' in page.locator('#visualTaskInstruction').inner_text()
+            page.locator('#visualTestTemplate').select_option('pelican-svg')
+            assert page.locator('#visualRetryTransient').is_checked()
             assert calls == []
             page.locator('#visualTestModel').select_option('second-model')
             page.locator('[data-visual-config="options"]').click()
@@ -167,8 +180,11 @@ with tempfile.TemporaryDirectory() as directory:
             page.locator('#visualTestLimit').fill('4096')
             page.locator('[data-visual-config="content"]').click()
             page.locator('.visual-template-library>summary').click()
+            page.locator('#visualTestTemplate').select_option('draft')
             page.locator('#visualTemplateName').fill('Custom card')
-            page.locator('#visualTestPrompt').fill('Draw a pelican riding a bicycle as a complete HTML document.')
+            prompt = 'Draw a pelican riding a bicycle as a complete HTML document.'
+            page.locator('#visualTestPrompt').fill(prompt)
+            assert '不附加格式要求' in page.locator('#visualPromptNote').inner_text()
             page.locator('#visualTemplateSave').click()
             page.wait_for_function('document.querySelector("#visualTemplateStatus").textContent.includes("已保存")')
             assert calls == []
@@ -191,6 +207,9 @@ with tempfile.TemporaryDirectory() as directory:
             page.wait_for_function('document.querySelector("#visualTestStatus").textContent.includes("测试完成")')
             assert len(calls) == 1 and calls[0]['model'] == 'second-model'
             assert calls[0]['reasoning_effort'] == 'low'
+            # `calls` records the provider wire payload, not the admin form settings.
+            assert {'expected_format', 'retry_on_format_error', 'retry_on_transient_error', 'prompt'}.isdisjoint(calls[0])
+            assert calls[0]['messages'] == [{'role': 'user', 'content': prompt}]
             assert page.locator('#visualPreviewFrame').is_visible()
             assert page.locator('#visualPreviewFrame').get_attribute('sandbox') == ''
             page.frame_locator('#visualPreviewFrame').locator('svg').wait_for()

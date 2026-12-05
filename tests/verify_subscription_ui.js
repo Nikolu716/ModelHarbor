@@ -26,7 +26,8 @@ const subscription = {name: "ChatGPT", provider: "chatgpt", enabled: true, chatg
   chatgpt: {connected: true, email: "plus@example.test"}, chatgpt_usage: {status: "connected", updated_at: 1900000000, windows: [
     {name: "<img src=x>", window: "primary", used_percent: 20, duration_mins: 300, resets_at: 1900001000},
     {name: "Codex", window: "secondary", used_percent: 35, duration_mins: 10080}], reset_credits: {availableCount: 2}}};
-w.STATIONS = [subscription, {name: "Other", provider: "openai", enabled: true, effective_models: ["other-model"], probe_model_candidates: ["other-model"]}];
+const scene = "雨后，一只鹈鹕骑着自行车穿过街道。";
+w.STATIONS = [subscription, {name: "OpenCode", provider: "opencode", enabled: true, probe_model_candidates: ["hungerg-free"], model_api_paths: {"hungerg-free": ["/chat/completions"]}}];
 w.statusData = {stations: w.STATIONS};
 w.editingStation = null;
 w.escapeHtml = value => String(value ?? "").replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
@@ -42,7 +43,9 @@ w.api = async (url, method = "GET", _reload, body, options) => {
   if (url.includes("/usage")) return heldUsage || subscription.chatgpt_usage;
   if (url.endsWith("/subscription-retry")) return heldRetry;
   if (url.endsWith("/codex-login")) return {status: "pending", user_code: "TEST-1234", expires_at: Date.now() / 1000 + 600};
-  if (url === "/admin/visual-tests/prompts") return [{id: "builtin", name: "Draw", prompt: "Draw an SVG", builtin: true}];
+  if (url === "/admin/visual-tests/prompts") return [
+    {id: "builtin", name: "Draw", prompt: "Draw an SVG", instruction: "Draw an SVG", subject: "a circle", expected_format: "svg", builtin: true},
+    {id: "custom", name: "场景", prompt: scene, expected_format: "html", builtin: false}];
   if (url.endsWith("/visual-test")) {
     if (method === "POST") {
       if (visualError) throw visualError;
@@ -66,15 +69,82 @@ async function open(name) {
   await settle();
 }
 async function main() {
-  await open("Other");
-  const limit = d.getElementById("visualTestLimit");
+  const $ = id => d.getElementById(id);
+  const select = (id, value) => { $(id).value = value; $(id).dispatchEvent(new w.Event("change")); };
+  const submitTest = () => $("visualTestForm").dispatchEvent(new w.Event("submit", {bubbles: true, cancelable: true}));
+  const visualPosts = () => calls.filter(call => call.url.endsWith("/visual-test") && call.method === "POST");
+  await open("OpenCode");
+  const limit = $("visualTestLimit");
+  assert.equal($("visualRetryFormat").checked, false);
+  $("visualRetryFormat").click();
   assert.equal(limit.value, "12000");
   assert.equal(limit.closest("label").hidden, false);
   limit.value = "25000";
-  d.getElementById("visualTestForm").dispatchEvent(new w.Event("submit", {bubbles: true, cancelable: true}));
-  await settle();
-  assert.equal(calls.find(call => call.method === "POST").body.max_output_tokens, 25000);
-  d.getElementById("visualTestClose").click();
+  submitTest(); await settle();
+  const builtin = visualPosts().at(-1).body;
+  assert.equal(builtin.max_output_tokens, 25000);
+  assert.equal(builtin.template_id, "builtin");
+  assert.equal(builtin.retry_on_format_error, true);
+  assert.equal(builtin.retry_on_transient_error, true);
+  $("visualTestClose").click();
+  await open("OpenCode");
+  const note = $("visualPromptNote");
+  select("visualTestTemplate", "custom");
+  assert.match(note.textContent, /首次请求.*完整的 HTML/);
+  select("visualTestTemplate", "draft");
+  assert.match(note.textContent, /原提示词.*不附加格式要求/);
+  $("visualTestPrompt").value = scene;
+  select("visualExpectedFormat", "text");
+  assert.match(note.textContent, /首次请求.*纯文本/);
+  select("visualExpectedFormat", "svg");
+  assert.match(note.textContent, /首次请求.*完整的 SVG/);
+  assert.equal(visualPosts().length, 1);
+  $("visualRetryTransient").click();
+  submitTest(); await settle();
+  const draft = visualPosts().at(-1).body;
+  assert.equal(draft.model, "hungerg-free");
+  assert.equal(draft.template_id, "draft");
+  assert.equal(draft.expected_format, "svg");
+  assert.equal(draft.prompt, scene);
+  assert.equal("retry_on_format_error" in draft, false);
+  assert.equal("retry_on_transient_error" in draft, false);
+  $("visualTestClose").click();
+  const prose = "鹈鹕在雨后的街道上骑行。<b>这是一段描述，不是图形。</b>";
+  const wire = `data: ${JSON.stringify({choices: [{delta: {content: prose}}]})}\n\ndata: [DONE]`;
+  visualState = {running: false, result: {...draft, id: "bad-format", source: "manual",
+    protocol: "chat_completions", created_at: Date.now() / 1000, http_status: 200, ok: false,
+    failure_kind: "format", format_error: {code: "missing_svg", message: "没有完整 SVG"},
+    raw_text: prose, raw_response: wire, artifact: "", preview_html: "", error: "没有完整 SVG"}};
+  await open("OpenCode");
+  assert.equal($("visualTestTemplate").value, "draft");
+  assert.match(note.textContent, /首次请求.*完整的 SVG/);
+  assert.equal($("visual-panel-source").hidden, false);
+  assert.equal($("visual-panel-source").textContent, prose);
+  assert.equal($("visual-panel-source").childElementCount, 0);
+  assert.equal($("visualPreviewFrame").hasAttribute("srcdoc"), false);
+  assert.match($("visualDiagnosisEvidence").textContent, /missing_svg/);
+  assert.equal($("visual-panel-raw").hidden, true);
+  $("visual-tab-raw").click();
+  assert.equal($("visual-panel-raw").hidden, false);
+  assert.equal($("visual-panel-raw").textContent, wire);
+  assert.equal(visualPosts().length, 2);
+  assert.equal(d.getElementById("visualDiagnosisTitle").textContent, "输出不符合任务格式");
+  assert.equal(d.getElementById("visualPreviewFrame").hidden, true);
+  assert.match(d.getElementById("visualDiagnosisText").textContent, /没有完整 SVG/);
+  $("visualTestClose").click();
+  visualState = null;
+  for (const [format, templateId] of [["html", "custom"], ["auto", "draft"]]) {
+    await open("OpenCode");
+    select("visualTestTemplate", "custom");
+    select("visualExpectedFormat", format);
+    submitTest(); await settle();
+    const body = visualPosts().at(-1).body;
+    assert.equal(body.prompt, scene);
+    assert.equal(body.template_id, templateId);
+    assert.equal(body.expected_format, format);
+    assert.equal("retry_on_format_error" in body, false);
+    $("visualTestClose").click();
+  }
   await open("ChatGPT");
   assert.equal(limit.closest("label").hidden, true);
   assert.equal(limit.disabled, true);
@@ -84,6 +154,12 @@ async function main() {
   await settle();
   const submitted = calls.filter(call => call.method === "POST").at(-1).body;
   assert.equal(submitted.model, "gpt-test");
+  assert.equal(submitted.template_id, "builtin");
+  assert.equal(submitted.subject, "a circle");
+  assert.equal("retry_on_format_error" in submitted, false);
+  assert.equal("retry_on_transient_error" in submitted, false);
+  assert.equal(d.getElementById("visualRetryFormat").disabled, true);
+  assert.equal(d.getElementById("visualRetryTransient").disabled, true);
   assert.equal("max_output_tokens" in submitted, false);
   d.getElementById("visualTestClose").click();
   // Manual IQ tests obey the same passive recovery gate as real traffic.
@@ -94,9 +170,7 @@ async function main() {
   visualState = {running: false, result: null, quota_exhausted: true,
     quota_resume_at: subscription.quota_resume_at, protection: subscription.protection};
   await open("ChatGPT");
-  const run = d.getElementById("visualTestRun"), form = d.getElementById("visualTestForm");
-  const submitTest = () => form.dispatchEvent(new w.Event("submit", {bubbles: true, cancelable: true}));
-  const visualPosts = () => calls.filter(call => call.url.endsWith("/visual-test") && call.method === "POST");
+  const run = d.getElementById("visualTestRun");
   const countdown = intervals.find(callback => callback.toString().includes("syncRunControl()"));
   assert.ok(countdown);
   Object.defineProperty(d, "hidden", {configurable: true, value: false});

@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import AsyncMock
 
 from app.config import GatewayConfig, StationConfig
-from app.errors import UpstreamError
+from app.errors import UpstreamError, classify_error
 from app.health import HealthMonitor
 from app.state import Registry, STATUS_DOWN
 from app.stats import EventLog
@@ -149,6 +149,57 @@ class QuotaRecoveryTests(unittest.TestCase):
 
 
 class QuotaHandleFailureTests(unittest.TestCase):
+    def test_rolling_and_concurrency_quota_429s_cool_only_the_affected_key(self):
+        from app.proxy import OpenAIProxy
+        gateway = GatewayConfig(fail_threshold=1)
+        registry = Registry(gateway, [make_station(), make_station("beta", api_key="second")])
+        a, b = registry.get("alpha"), registry.get("beta")
+        with tempfile.TemporaryDirectory() as directory:
+            proxy = OpenAIProxy(registry, gateway, EventLog(directory))
+            for content in ("Concurrent request quota exceeded", "Tokens per minute quota exceeded",
+                            '{"error":{"code":"rate_limit_exceeded","message":"Quota exceeded"}}'):
+                err = classify_error("alpha", 429, content)
+                proxy._handle_failure(a, err, "120")
+                self.assertFalse(a.quota_exhausted)
+                self.assertEqual(a.consecutive_failures, 0)
+                self.assertGreater(a.rate_limit_until, time.time() + 119)
+                self.assertIsNone(proxy.router.unavailable_reason(b))
+            exhausted = classify_error("alpha", 429, '{"error":{"code":"insufficient_quota","message":"Too many requests"}}')
+            self.assertTrue(exhausted.quota)
+            for status in (200, 503):
+                err = classify_error("alpha", status, '{"error":{"code":"concurrency_limit_exceeded","message":"Quota exceeded"}}')
+                proxy._handle_failure(a, err, "120")
+                self.assertEqual(err.status_code, 429)
+                self.assertFalse(a.quota_exhausted)
+                self.assertEqual(a.consecutive_failures, 0)
+                self.assertIsNone(proxy.router.unavailable_reason(b))
+
+    def test_expired_token_is_auth_and_legacy_quota_migration_preserves_other_protection(self):
+        cfg = make_station()
+        reason = "Your authentication token has expired. Please try refreshing it."
+        error = classify_error(cfg.name, 401, reason)
+        self.assertFalse(error.quota)
+        self.assertTrue(error.deterministic)
+        self.assertTrue(classify_error(cfg.name, 403, "Your subscription has expired").quota)
+        from app.state import StationState
+        st = StationState(cfg)
+        st.mark_quota_exhausted(UpstreamError(cfg.name, 401, reason, quota=True))
+        st.mark_rate_limited(120)
+        restored = StationState(cfg)
+        restored.restore_durable(st.durable_view())
+        self.assertFalse(restored.quota_exhausted)
+        self.assertEqual(restored.rate_limit_until, st.rate_limit_until)
+        st.mark_quota_exhausted(classify_error(cfg.name, 403, "Your subscription has expired"))
+        restored.restore_durable(st.durable_view())
+        self.assertTrue(restored.quota_exhausted)
+        st.mark_quota_exhausted(UpstreamError(cfg.name, 429, "TPM quota exceeded", quota=True))
+        restored.restore_durable(st.durable_view())
+        self.assertFalse(restored.quota_exhausted)
+        self.assertEqual(restored.rate_limit_until, st.rate_limit_until)
+        st.mark_quota_exhausted(UpstreamError(cfg.name, 429, "Daily quota exceeded", quota=True))
+        restored.restore_durable(st.durable_view())
+        self.assertTrue(restored.quota_exhausted)
+
     def test_request_quota_marks_request_source(self) -> None:
         from app.proxy import OpenAIProxy
 

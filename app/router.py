@@ -29,6 +29,7 @@ class RoutePermit:
     origin_limiter: object | None = None
     origin_recovery_lock: asyncio.Lock | None = None
     origin_recovery: bool = False
+    breaker_revision: int = 0
 
 
 class Router:
@@ -98,10 +99,11 @@ class Router:
             return "账号正在恢复验证"
         recovery = st.status == STATUS_DOWN or st.native_usage_limited
         origin = self.registry.ensure_origin_limiter(st)
-        if now < origin.cooldown_until:
-            return "共享上游正在冷却"
-        if origin.recovery_required and origin.recovery_lock.locked():
-            return "共享上游正在恢复验证"
+        if (now < origin.cooldown_until or origin.recovery_required) and origin.covers(st):
+            if now < origin.cooldown_until:
+                return "共享上游正在冷却"
+            if origin.recovery_lock.locked():
+                return "共享上游正在恢复验证"
         if recovery and (st.recovery_inflight or st.generation_probe_lock.locked()):
             return "站点正在恢复验证"
         if not self.registry.is_routeable(st, now):
@@ -112,8 +114,10 @@ class Router:
             if st.status == STATUS_DOWN:
                 return "站点正在熔断冷却"
             return "站点暂不可路由"
-        if recovery and origin.recovery_lock.locked():
-            return "共享上游正在恢复验证"
+        if recovery and any(
+                peer.recovery_inflight and peer.connection_signature() == st.connection_signature()
+                for peer in self.registry.states.values() if peer is not st):
+            return "此凭据正在恢复验证"
         if recovery and now < st.recovery_attempt_at + max(1.0, self.gateway.cool_down):
             return "站点正在等待下一次恢复验证"
         if check_concurrency and origin.semaphore.locked():
@@ -122,81 +126,56 @@ class Router:
             return "并发已满"
         return None
 
-    async def acquire(self, st: StationState, timeout: float = 0.0) -> RoutePermit | None:
+    async def acquire(self, st: StationState, timeout: float = 0.0, *, signature: str | None = None) -> RoutePermit | None:
         """尝试获取站点并发额度；timeout=0 时立即失败不等待。"""
         if self.unavailable_reason(st, check_concurrency=False):
             return None
         sem = self.registry.ensure_semaphore(st)
         origin = self.registry.ensure_origin_limiter(st)
         origin_sem = origin.semaphore
-        station_acquired = False
-        origin_acquired = False
+        if timeout <= 0 and (sem.locked() or origin_sem.locked()):
+            return None
         try:
-            # Check both before acquiring either one.  The normal zero-wait
-            # path therefore never consumes a station slot for a full origin.
-            if sem.locked() or origin_sem.locked():
-                return None
-            if timeout > 0:
-                deadline = asyncio.get_running_loop().time() + timeout
-                await asyncio.wait_for(origin_sem.acquire(), timeout)
-                origin_acquired = True
-                remaining = max(0.0, deadline - asyncio.get_running_loop().time())
-                try:
-                    await asyncio.wait_for(sem.acquire(), remaining)
-                except asyncio.TimeoutError:
-                    origin_sem.release()
-                    origin_acquired = False
-                    return None
-                station_acquired = True
-            else:
-                await origin_sem.acquire()
-                origin_acquired = True
+            async with asyncio.timeout(timeout if timeout > 0 else None):
+                # A waiter for a busy key must leave the shared slots for its peers.
                 await sem.acquire()
-                station_acquired = True
-        except BaseException:
-            if station_acquired:
-                sem.release()
-            if origin_acquired:
-                origin_sem.release()
-            raise
-        if not station_acquired or not origin_acquired:
-            if station_acquired:
-                sem.release()
-            if origin_acquired:
-                origin_sem.release()
+                try:
+                    await origin_sem.acquire()
+                except BaseException:
+                    sem.release()
+                    raise
+        except TimeoutError:
             return None
         now = time.time()
         native_recovery = st.native_usage_limited
         recovery = st.status == STATUS_DOWN or native_recovery
-        origin_recovery = origin.recovery_required
-        if self.unavailable_reason(st, check_concurrency=False):
+        if (self.registry.get(st.cfg.name) is not st or sem is not st.semaphore
+                or origin_sem is not origin.semaphore or origin.key != st.cfg.origin_key
+                or signature is not None and signature != st.connection_signature()
+                or self.unavailable_reason(st, check_concurrency=False)):
             sem.release()
             origin_sem.release()
             return None
+        origin_recovery = origin.recovery_required and origin.covers(st)
         recovery_lock = None
-        if recovery or origin_recovery:
-            # Only one channel may validate a shared origin after a breaker.
-            if origin.recovery_lock.locked():
-                sem.release()
-                origin_sem.release()
-                return None
+        if origin_recovery:
+            recovery_lock = origin.recovery_lock
             try:
-                await origin.recovery_lock.acquire()
+                await recovery_lock.acquire()
             except BaseException:
                 sem.release()
                 origin_sem.release()
                 raise
-            recovery_lock = origin.recovery_lock
-            if recovery:
-                st.recovery_inflight = True
-                st.recovery_attempt_at = now
-                if native_recovery:
-                    st.begin_quota_recovery(now)
+        if recovery:
+            st.recovery_inflight = True
+            st.recovery_attempt_at = now
+            if native_recovery:
+                st.begin_quota_recovery(now)
         origin.active += 1
         return RoutePermit(sem, recovery, quota_revision=st.quota_revision,
                            native_recovery=native_recovery, signature=st.connection_signature(), recovery_at=now,
                            origin_limiter=origin, origin_recovery_lock=recovery_lock,
-                           origin_recovery=origin_recovery)
+                           origin_recovery=origin_recovery, breaker_revision=st.breaker_revision)
 
     def release(self, st: StationState, permit: RoutePermit, outcome: str = "cancelled",
                 error: str = "request_aborted") -> None:
@@ -206,12 +185,12 @@ class Router:
             origin = permit.origin_limiter
             if origin is not None:
                 origin.active = max(0, origin.active - 1)
-                if outcome == "success":
+                if outcome == "success" and permit.signature == st.connection_signature():
                     self.registry.note_origin_success(st, limiter=origin)
-                if permit.origin_recovery_lock is not None and permit.origin_recovery_lock.locked():
+                if permit.origin_recovery_lock is not None:
                     permit.origin_recovery_lock.release()
                 origin.semaphore.release()
-            if permit.recovery:
+            if permit.recovery and permit.recovery_at == st.recovery_attempt_at:
                 st.recovery_inflight = False
             if permit.native_recovery:
                 st.finish_quota_recovery(outcome, error, revision=permit.quota_revision,

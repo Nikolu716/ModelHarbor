@@ -1184,13 +1184,14 @@ class OpenAIProxy:
             retryable=True,
         )
 
-    def _record_request_failure(self, st: StationState, err: UpstreamError, **evidence):
+    def _record_request_failure(self, st: StationState, err: UpstreamError, *, breaker_revision=None,
+                                origin_recovery=False, **evidence):
         st.record_failure(err, **evidence)
         if evidence.get('signature') is not None and evidence['signature'] != st.connection_signature():
             return
-        self.registry.note_origin_failure(st, err)
-        if err.retryable and not err.deterministic and not err.quota and err.status_code != 429:
-            st.mark_transient_failure(err, self.gateway, source='request')
+        if (err.retryable and not err.deterministic and not err.quota and err.status_code != 429
+                and st.mark_transient_failure(err, self.gateway, source='request', revision=breaker_revision)):
+            self.registry.note_origin_failure(st, err, recovery_trial=origin_recovery)
 
     def _handle_failure(self, st: StationState, err: UpstreamError, retry_after: str | None = None, **evidence) -> UpstreamError:
         """记录失败并按计费策略处理，返回 err 供调用方判断是否继续换站/重试。
@@ -1321,11 +1322,13 @@ class OpenAIProxy:
             except (MissingOpenCodeSession, UnsupportedWireRequest, ValueError) as exc:
                 local_errors.append(str(exc))
                 continue  # No upstream I/O, semaphore, or station-health failure.
-            permit = await self.router.acquire(st)
+            permit = await self.router.acquire(st, signature=signature)
             if permit is None:
                 skipped.append(f"[{st.cfg.name}] {self.router.unavailable_reason(st) or '站点暂不可路由'}")
                 has_transient = True  # 下一轮可能不忙
                 continue
+            failure_evidence = dict(model=model, path=target_path, stream=False, signature=signature,
+                                    breaker_revision=permit.breaker_revision, origin_recovery=permit.origin_recovery)
             sent_attempts += 1
             if hasattr(body, 'retry_budget'):
                 body.retry_budget.sent_attempts += 1
@@ -1362,7 +1365,7 @@ class OpenAIProxy:
                         except (asyncio.TimeoutError, httpx.TimeoutException):
                             await _shielded_close(resp, self.registry)
                             err = first_byte_error(st.cfg.name)
-                            self._record_request_failure(st, err, model=model, path=target_path, stream=False, signature=signature)
+                            self._record_request_failure(st, err, **failure_evidence)
                             route_error = str(err)
                             attempts.append(f"[{st.cfg.name}] {STUCK_MSG}")
                             has_transient = True
@@ -1370,7 +1373,7 @@ class OpenAIProxy:
                         except httpx.TransportError as e:
                             await _shielded_close(resp, self.registry)
                             err = connect_error(st.cfg.name, type(e).__name__)
-                            self._record_request_failure(st, err, model=model, path=target_path, stream=False, signature=signature)
+                            self._record_request_failure(st, err, **failure_evidence)
                             route_error = str(err)
                             attempts.append(str(err))
                             has_transient = True
@@ -1386,7 +1389,7 @@ class OpenAIProxy:
                             await _shielded_close(resp, self.registry)
                             err = timeout_error(st.cfg.name,
                                                 f"读取中断: {type(e).__name__}")
-                            self._record_request_failure(st, err, model=model, path=target_path, stream=False, signature=signature)
+                            self._record_request_failure(st, err, **failure_evidence)
                             route_error = str(err)
                             attempts.append(str(err))
                             has_transient = True
@@ -1412,7 +1415,7 @@ class OpenAIProxy:
                                 raw_error = _response_error_payload(body_bytes)
                         if raw_error is not None:
                             err = self._handle_failure(st, classify_error(st.cfg.name, 200, raw_error),
-                                                       retry_after=resp.headers.get('retry-after'), model=model, path=target_path, signature=signature)
+                                                       retry_after=resp.headers.get('retry-after'), **failure_evidence)
                             route_error = str(err)
                             if err.code == INVALID_ENCRYPTED_CONTENT:
                                 return _encrypted_history_response(err, sent_attempts), False
@@ -1436,7 +1439,7 @@ class OpenAIProxy:
                             except (ValueError, TypeError, KeyError):
                                 route_error = '上游响应不符合协议，无法转换'
                                 self._record_request_failure(st, connect_error(st.cfg.name, route_error),
-                                                             model=model, path=target_path, stream=False, signature=signature)
+                                                             **failure_evidence)
                                 attempts.append(f'[{st.cfg.name}] {route_error}')
                                 has_transient = True
                                 continue
@@ -1462,7 +1465,7 @@ class OpenAIProxy:
                     payload = await resp.aread()
                     await _shielded_close(resp, self.registry)
                     err = classify_error(st.cfg.name, resp.status_code, payload)
-                    err = self._handle_failure(st, err, resp.headers.get("retry-after"), model=model, path=target_path, stream=False, signature=signature)
+                    err = self._handle_failure(st, err, resp.headers.get("retry-after"), **failure_evidence)
                     route_error = str(err)
                     if err.code == INVALID_ENCRYPTED_CONTENT:
                         return _encrypted_history_response(err, sent_attempts), False
@@ -1483,7 +1486,7 @@ class OpenAIProxy:
                     attempts.append(f"[{st.cfg.name}] {route_error}")
                 else:
                     err = first_byte_error(st.cfg.name)
-                    self._record_request_failure(st, err, model=model, path=target_path, stream=False, signature=signature)
+                    self._record_request_failure(st, err, **failure_evidence)
                     route_error = str(err)
                     attempts.append(f"[{st.cfg.name}] {STUCK_MSG}")
                 has_transient = True
@@ -1492,13 +1495,13 @@ class OpenAIProxy:
                     err = self._local_pool_error(st, client)
                 else:
                     err = timeout_error(st.cfg.name)
-                    self._record_request_failure(st, err, model=model, path=target_path, stream=False, signature=signature)
+                    self._record_request_failure(st, err, **failure_evidence)
                 route_error = str(err)
                 attempts.append(str(err))
                 has_transient = True
             except httpx.TransportError as e:
                 err = connect_error(st.cfg.name, type(e).__name__)
-                self._record_request_failure(st, err, model=model, path=target_path, stream=False, signature=signature)
+                self._record_request_failure(st, err, **failure_evidence)
                 route_error = str(err)
                 attempts.append(str(err))
                 has_transient = True
@@ -1572,12 +1575,14 @@ class OpenAIProxy:
             except (MissingOpenCodeSession, UnsupportedWireRequest, ValueError) as exc:
                 local_errors.append(str(exc))
                 continue  # No upstream I/O, semaphore, or station-health failure.
-            permit = await self.router.acquire(st)
+            permit = await self.router.acquire(st, signature=signature)
             if permit is None:
                 skipped.append(f"[{st.cfg.name}] {self.router.unavailable_reason(st) or '站点暂不可路由'}")
                 has_transient = True
                 continue
 
+            failure_evidence = dict(model=model, path=target_path, stream=True, signature=signature,
+                                    breaker_revision=permit.breaker_revision, origin_recovery=permit.origin_recovery)
             sent_attempts += 1
             if hasattr(body, 'retry_budget'):
                 body.retry_budget.sent_attempts += 1
@@ -1607,7 +1612,7 @@ class OpenAIProxy:
                         )
                     except asyncio.TimeoutError:
                         err = first_byte_error(st.cfg.name)
-                        self._record_request_failure(st, err, model=model, path=target_path, stream=True, signature=signature)
+                        self._record_request_failure(st, err, **failure_evidence)
                         route_error = str(err)
                         attempts.append(f"[{st.cfg.name}] {STUCK_MSG}")
                         has_transient = True
@@ -1617,14 +1622,14 @@ class OpenAIProxy:
                             err = self._local_pool_error(st, client)
                         else:
                             err = timeout_error(st.cfg.name)
-                            self._record_request_failure(st, err, model=model, path=target_path, stream=True, signature=signature)
+                            self._record_request_failure(st, err, **failure_evidence)
                         route_error = str(err)
                         attempts.append(str(err))
                         has_transient = True
                         continue
                     except httpx.TransportError as e:
                         err = connect_error(st.cfg.name, type(e).__name__)
-                        self._record_request_failure(st, err, model=model, path=target_path, stream=True, signature=signature)
+                        self._record_request_failure(st, err, **failure_evidence)
                         route_error = str(err)
                         attempts.append(str(err))
                         has_transient = True
@@ -1635,7 +1640,7 @@ class OpenAIProxy:
                     if resp.status_code != 200:
                         payload = await resp.aread()
                         err = classify_error(st.cfg.name, resp.status_code, payload)
-                        err = self._handle_failure(st, err, resp.headers.get("retry-after"), model=model, path=target_path, stream=True, signature=signature)
+                        err = self._handle_failure(st, err, resp.headers.get("retry-after"), **failure_evidence)
                         route_error = str(err)
                         if err.code == INVALID_ENCRYPTED_CONTENT:
                             return _encrypted_history_response(err, sent_attempts), False
@@ -1654,7 +1659,7 @@ class OpenAIProxy:
                     except (asyncio.TimeoutError, httpx.TimeoutException):
                         await stream_iter.aclose()
                         err = first_byte_error(st.cfg.name)
-                        self._record_request_failure(st, err, model=model, path=target_path, stream=True, signature=signature)
+                        self._record_request_failure(st, err, **failure_evidence)
                         route_error = str(err)
                         attempts.append(f"[{st.cfg.name}] {STUCK_MSG}")
                         has_transient = True
@@ -1662,7 +1667,7 @@ class OpenAIProxy:
                     except httpx.TransportError as e:
                         await stream_iter.aclose()
                         err = connect_error(st.cfg.name, type(e).__name__)
-                        self._record_request_failure(st, err, model=model, path=target_path, stream=True, signature=signature)
+                        self._record_request_failure(st, err, **failure_evidence)
                         route_error = str(err)
                         attempts.append(str(err))
                         has_transient = True
@@ -1674,7 +1679,7 @@ class OpenAIProxy:
                     if raw_error is not None:
                         await stream_iter.aclose()
                         err = classify_error(st.cfg.name, 200, raw_error)
-                        err = self._handle_failure(st, err, resp.headers.get("retry-after"), model=model, path=target_path, stream=True, signature=signature)
+                        err = self._handle_failure(st, err, resp.headers.get("retry-after"), **failure_evidence)
                         route_error = str(err)
                         if err.code == INVALID_ENCRYPTED_CONTENT:
                             return _encrypted_history_response(err, sent_attempts), False
@@ -1733,8 +1738,7 @@ class OpenAIProxy:
                         err = (classify_error(st.cfg.name, 200, usage_parser.error_payload)
                                if usage_parser.error_payload else connect_error(st.cfg.name, error))
                         self._handle_failure(st, err, retry_after=resp.headers.get('retry-after'),
-                                             model=model, path=target_path, stream=True, counted=True,
-                                             switched=False, signature=signature)
+                                             counted=True, switched=False, **failure_evidence)
                     usage = usage_parser.last
                     if usage is not None and usage.tokens is not None:
                         eventlog.add_tokens(
@@ -1856,13 +1860,13 @@ class OpenAIProxy:
                 err = (self._local_pool_error(st, client) if isinstance(e, httpx.PoolTimeout)
                        else timeout_error(st.cfg.name))
                 if not isinstance(e, httpx.PoolTimeout):
-                    self._record_request_failure(st, err, model=model, path=target_path, stream=True, signature=signature)
+                    self._record_request_failure(st, err, **failure_evidence)
                 route_error = str(err)
                 attempts.append(str(err))
                 has_transient = True
             except httpx.TransportError as e:
                 err = connect_error(st.cfg.name, type(e).__name__)
-                self._record_request_failure(st, err, model=model, path=target_path, stream=True, signature=signature)
+                self._record_request_failure(st, err, **failure_evidence)
                 route_error = str(err)
                 attempts.append(str(err))
                 has_transient = True

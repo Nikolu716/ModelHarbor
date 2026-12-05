@@ -9,7 +9,7 @@
   <link rel="apple-touch-icon" href="/static/brand-mark-180.png?v=4">
   <link rel="stylesheet" href="/static/dashboard.css?v=53">
   <link rel="stylesheet" href="/static/model-mappings.css?v=4">
-  <link rel="stylesheet" href="/static/visual-tests.css?v=10">
+  <link rel="stylesheet" href="/static/visual-tests.css?v=12">
   <link rel="stylesheet" href="/static/selects.css?v=1">
 </head>
 <body>
@@ -568,16 +568,22 @@
           <div class="visual-content-selectors"><div><label for="visualTestModel">测试模型</label><select id="visualTestModel"></select></div><div>
           <div class="visual-template-heading"><label for="visualTestTemplate">提示词模板</label><button id="visualTemplateNew" class="policy-link" type="button">新建</button></div>
           <select id="visualTestTemplate"></select></div></div>
-          <label class="sr-only" for="visualTestPrompt">测试提示词</label><textarea id="visualTestPrompt" rows="7" maxlength="12000" required spellcheck="false"></textarea>
-          <p class="visual-prompt-note" id="visualPromptNote">经典题目只要求生成 SVG；可自行修改提示词，不会自动调用模型。</p>
+          <div id="visualTaskContract" class="visual-task-contract" hidden><strong>固定任务要求</strong><pre id="visualTaskInstruction"></pre></div>
+          <label id="visualSubjectLabel" hidden>测试题材<textarea id="visualTestSubject" rows="5" maxlength="12000" required spellcheck="false" placeholder="描述要生成的画面或内容"></textarea></label>
+          <label id="visualPromptLabel" for="visualTestPrompt">测试指令</label><textarea id="visualTestPrompt" rows="7" maxlength="12000" required spellcheck="false"></textarea>
+          <div class="visual-run-options"><label>输出格式<select id="visualExpectedFormat" aria-describedby="visualPromptNote"><option value="auto">自动识别 · 不额外约束</option><option value="svg">SVG · 严格校验</option><option value="html">HTML · 严格校验</option><option value="text">纯文本</option></select></label></div>
+          <p class="visual-prompt-note" id="visualPromptNote" aria-live="polite"></p>
           <details class="visual-template-library"><summary>保存为自定义模板</summary><div class="visual-template-save"><label class="sr-only" for="visualTemplateName">自定义模板名称</label><input id="visualTemplateName" maxlength="60" placeholder="自定义模板名称" autocomplete="off"><button id="visualTemplateSave" class="button secondary" type="button">另存为</button></div>
           <div class="visual-template-actions"><button id="visualTemplateUpdate" class="policy-link" type="button" hidden>更新模板</button><button id="visualTemplateDelete" class="policy-link text-danger" type="button" hidden>删除模板</button><span id="visualTemplateStatus" role="status" aria-live="polite"></span></div></details>
           <p class="visual-cost-note">测试在后台执行，可随时关闭。每站保留最近一次结果；用量可在结果详情查看。</p>
           </div><div id="visual-config-options" hidden>
           <div class="visual-run-options"><label>推理深度<select id="visualTestReasoning"><option value="auto">跟随站点配置</option><option value="omit">上游默认 · 不传参数</option><option value="none">None · 不推理</option><option value="minimal">Minimal · 极低</option><option value="low">Low · 低</option><option value="medium">Medium · 中</option><option value="high">High · 高</option><option value="xhigh">XHigh · 更高</option><option value="max">Max · 最高</option></select></label><label>输出 Token 上限<input id="visualTestLimit" type="number" min="1" step="1" value="12000" required></label></div>
+          <label class="visual-retry-option" id="visualRetryLabel"><input id="visualRetryFormat" type="checkbox">格式不合格时最多再请求一次</label>
+          <label class="visual-retry-option" id="visualTransientRetryLabel"><input id="visualRetryTransient" type="checkbox" checked>上游繁忙或空响应时最多重试一次</label>
+          <p class="visual-prompt-note" id="visualRetryNote">手动测试默认对上游 429 / 502 / 503 / 504 和完整但空白的响应重试一次；尊重 Retry-After。额度、鉴权、参数错误、截断和取消不重试。重试可能增加上游用量。</p>
           <p class="visual-prompt-note" id="visualLimitNote">默认 12,000 Token，可自由修改，网关原样发送；超出模型范围时显示上游错误。</p>
           <div class="visual-compatibility"><label>请求协议<select id="visualTestProtocol"><option value="auto">自动 · 匹配模型协议</option><option value="responses">Responses</option><option value="chat_completions">Chat Completions</option><option value="chat_completions_legacy">Chat · 旧版 max_tokens</option><option value="messages">Anthropic Messages</option><option value="generate_content">Gemini GenerateContent</option></select></label><p class="visual-prompt-note" id="visualProtocolNote">参数不受支持时直接显示错误，不会自动重发。</p></div>
-          <p class="visual-cost-note">生成可能计费，最长等待 120 秒。更高的推理深度与输出上限可能增加用量。</p>
+          <p class="visual-cost-note">生成可能计费，最长等待 120 秒。更高的推理深度与输出上限可能增加用量。格式验收在本地完成，不额外调用模型。</p>
           </div>
           <div id="visual-config-schedule" hidden>
             <div class="visual-schedule-heading"><div><strong>定时生成</strong><p>只在当前使用的账号生效</p></div><label class="visual-switch"><input id="visualScheduleEnabled" type="checkbox" aria-label="开启自动测试"><span aria-hidden="true"></span></label></div>
@@ -641,7 +647,7 @@
   <script src="/static/go-usage.js?v=2" defer></script>
   <script src="/static/analytics.js?v=8" defer></script>
   <script src="/static/accounts.js?v=17" defer></script>
-  <script src="/static/visual-tests.js?v=13" defer></script>
+  <script src="/static/visual-tests.js?v=18" defer></script>
   <script src="/static/model-mappings.js?v=4" defer></script>
   <script src="/static/selects.js?v=1" defer></script>
 

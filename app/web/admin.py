@@ -145,11 +145,16 @@ def create_admin_router(registry: Registry, gateway: GatewayConfig,
     async def chatgpt_usage(profile: str, refresh: bool = False):
         try:
             bridge = registry.chatgpt.codex_account(profile)
-            if bridge.login and bridge.login.get("status") == "completed":
-                return await bridge.refresh()
             if bridge.login and bridge.login.get("status") == "pending":
                 return bridge.login
-            return await bridge.refresh() if refresh else bridge.view()
+            if refresh or bridge.login and bridge.login.get("status") == "completed":
+                previous = bridge.next_refresh_at
+                try:
+                    return await bridge.refresh()
+                finally:
+                    if bridge.next_refresh_at and (not previous or bridge.next_refresh_at < previous):
+                        _wake_monitor()
+            return bridge.view()
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
 

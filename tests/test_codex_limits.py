@@ -519,7 +519,8 @@ class NativeLimitTests(unittest.IsolatedAsyncioTestCase):
             entered.set()
             await release.wait()
             event = {'type': 'response.completed', 'response': {'id': 'resp_ok',
-                'output': [{'type': 'message', 'content': [{'type': 'output_text', 'text': '<svg></svg>'}]}]}}
+                'output': [{'type': 'message', 'content': [{'type': 'output_text',
+                    'text': '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10"/></svg>'}]}]}}
             return httpx.Response(200, content=('data: ' + json.dumps(event) + '\n\n').encode(),
                                   headers={'content-type': 'text/event-stream'})
         self.st.client = httpx.AsyncClient(transport=httpx.MockTransport(upstream))

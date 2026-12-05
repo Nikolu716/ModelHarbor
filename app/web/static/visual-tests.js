@@ -63,7 +63,7 @@
       const item = STATIONS.find(item => item.name === cell.dataset.tableVisual);
       if (!item) continue;
       const s = item.visual_test, running = item.visual_running;
-      const key = JSON.stringify([s?.id, s?.preview_available, s?.model]);
+      const key = JSON.stringify([s?.id, s?.preview_available, s?.model, s?.failure_kind, s?.ok]);
       let entry = tablePreviews.get(item.name);
       if (!entry || entry.key !== key) {
         const button = document.createElement("button");
@@ -77,7 +77,7 @@
         if (s?.preview_available) button.dataset.visualThumbnail = s.id;
         const canvas = document.createElement("span");
         canvas.className = "visual-thumbnail-image";
-        canvas.textContent = s?.preview_available ? "读取预览…" : running ? "生成中…" : s ? "查看结果 ↗" : "未测试";
+        canvas.textContent = s?.preview_available ? "读取预览…" : running ? "生成中…" : s?.failure_kind === "format" ? "格式错误 ↗" : s ? "查看结果 ↗" : "未测试";
         button.append(canvas);
         entry = {key, button}; tablePreviews.set(item.name, entry);
       }
@@ -89,7 +89,7 @@
         const marker = document.createElement("span"); marker.className = "visual-thumbnail-running"; marker.title = "后台生成中";
         entry.button.append(marker);
       } else if (!running) dot?.remove();
-      if (!s?.preview_available) entry.button.querySelector(".visual-thumbnail-image").textContent = running ? "生成中…" : s ? "查看结果 ↗" : "未测试";
+      if (!s?.preview_available) entry.button.querySelector(".visual-thumbnail-image").textContent = running ? "生成中…" : s?.failure_kind === "format" ? "格式错误 ↗" : s ? "查看结果 ↗" : "未测试";
       if (cell.firstElementChild !== entry.button) cell.replaceChildren(entry.button);
     }
     observeThumbnails();
@@ -172,8 +172,15 @@
   el("visualGalleryNext").addEventListener("click", () => { galleryPage++; renderGallery(); });
   new ResizeObserver(() => requestAnimationFrame(renderGallery)).observe(grid);
 
+  function copyContent() {
+    if (view === "raw") return result?.raw_response || result?.raw_text;
+    return (result?.failure_kind !== "format" && result?.artifact) || result?.raw_text;
+  }
+
   function setView(value) {
     view = value;
+    el("visualTestCopy").disabled = !copyContent();
+    el("visualTestCopy").textContent = value === "raw" ? "复制原文" : result?.failure_kind === "format" ? "复制正文" : "复制代码";
     for (const button of dialog.querySelectorAll("[data-visual-tab]")) {
       const active = button.dataset.visualTab === value;
       button.setAttribute("aria-selected", String(active));
@@ -185,45 +192,53 @@
   function showResult(value) {
     result = value;
     const frame = el("visualPreviewFrame");
-    frame.hidden = !value?.preview_html;
-    el("visualPreviewEmpty").hidden = Boolean(value?.preview_html);
-    if (value?.preview_html) frame.srcdoc = value.preview_html;
+    const formatFailure = value?.failure_kind === "format";
+    const preview = !formatFailure && value?.preview_html;
+    frame.hidden = !preview;
+    el("visualPreviewEmpty").hidden = Boolean(preview);
+    if (preview) frame.srcdoc = preview;
     else frame.removeAttribute("srcdoc");
-    el("visual-panel-source").textContent = value?.artifact || "暂无完整 HTML / SVG。可在「原始返回」查看模型输出。";
+    el("visual-tab-source").textContent = formatFailure ? "模型正文" : "HTML / SVG";
+    el("visual-panel-source").textContent = formatFailure ? value.raw_text || "没有返回可见正文。"
+      : value?.artifact || "暂无完整 HTML / SVG。可在「原始返回」查看模型输出。";
     const noText = Boolean(value && !value.raw_text);
     el("visual-panel-raw").textContent = value?.raw_response || value?.raw_text || (value
       ? "本次请求已有结果记录，但没有返回可见正文。此历史记录未保存 HTTP / SSE 原文，无法补回。"
       : "尚未发送测试请求。");
-    el("visualResultDiagnosis").hidden = !noText;
+    el("visualResultDiagnosis").hidden = !formatFailure && !noText && !value?.truncated;
     const completedRequest = value?.http_status >= 200 && value?.http_status < 300;
-    el("visualDiagnosisTitle").textContent = value?.truncated ? "达到本次输出 Token 上限，尚未生成正文" : completedRequest ? "请求已结束，未生成可见正文" : "本次测试未完成";
+    el("visualDiagnosisTitle").textContent = formatFailure ? "输出不符合任务格式" : value?.truncated ? "达到本次输出 Token 上限，尚未生成正文" : completedRequest ? "请求已结束，未生成可见正文" : "本次测试未完成";
     const usage = value?.usage || {};
-    el("visualDiagnosisText").textContent = !completedRequest ? (value?.error || "没有返回可预览的内容") : "输入 " + (usage.input_tokens ?? "—") + " · 输出 " + (usage.output_tokens ?? "—") + " Token；没有 HTML / SVG 可供预览。" +
+    el("visualDiagnosisText").textContent = formatFailure
+      ? (value?.format_error?.message || value?.error || "模型已返回内容，但未通过所选格式验收。") + " 原始返回已保留，本次不生成预览。"
+      : !completedRequest ? (value?.error || "没有返回可预览的内容") : "输入 " + (usage.input_tokens ?? "—") + " · 输出 " + (usage.output_tokens ?? "—") + " Token；没有 HTML / SVG 可供预览。" +
       (value?.diagnostics?.reasoning_observed || value?.diagnostics?.reasoning_tokens > 0
         ? "上游报告了推理内容。" : "这些输出是否用于内部推理，当前记录无法确认。");
-    el("visualDiagnosisEvidence").textContent = (value?.diagnostics?.finish_reasons?.length ? "结束原因：" + value.diagnostics.finish_reasons.join(" / ") + "。" : "") +
-      (completedRequest ? "可降低模型支持的推理深度，或手动增加输出上限后再测；不会自动重试。" : "请根据上游错误调整配置；未自动重试或切换线路。");
-    el("visualTestCopy").disabled = !value?.raw_text;
+    el("visualDiagnosisEvidence").textContent = (formatFailure ? `验收码：${value.format_error?.code || "invalid_format"}。` : "") +
+      (value?.diagnostics?.finish_reasons?.length ? "结束原因：" + value.diagnostics.finish_reasons.join(" / ") + "。" : "") +
+      (value?.retry_used ? `已按设置执行一次${({format:"格式纠正",overloaded:"上游繁忙",empty_response:"空响应",transport:"连接异常"}[value.retry_reason] || "故障")}重试。` : completedRequest ? "默认不自动重试；可在生成参数中明确开启。" : "请根据上游错误调整配置；未自动重试或切换线路。");
     el("visualTestClear").hidden = !value;
     el("visualResultContext").hidden = !value;
-    el("visualResultContext").textContent = value ? `${value.source === "automatic" ? "自动" : "手动"} · ${value.model} · ${({responses:"Responses",messages:"Messages",generate_content:"Gemini",chat_completions:"Chat",chat_completions_legacy:"Chat"}[value.protocol] || value.protocol)} · 推理 ${value.effective_reasoning_effort || "上游默认"} · ${new Date(value.created_at * 1000).toLocaleString()}` : "";
+    el("visualResultContext").textContent = value ? `${value.source === "automatic" ? "自动" : "手动"} · ${value.model} · ${({responses:"Responses",messages:"Messages",generate_content:"Gemini",chat_completions:"Chat",chat_completions_legacy:"Chat"}[value.protocol] || value.protocol)} · 推理 ${value.effective_reasoning_effort || "上游默认"} · 格式 ${({svg:"SVG",html:"HTML",text:"纯文本",auto:"自动"}[value.expected_format] || "自动")} · ${value.attempt_count || 1} 次请求 · ${new Date(value.created_at * 1000).toLocaleString()}` : "";
     const messages = [];
     if (value?.configuration_changed) messages.push("连接配置已变化，当前显示保留的历史结果");
     if (value?.error && !noText) messages.push(value.error);
     if (value?.truncated && !noText) messages.push("输出达到上限或未完成，代码可能不完整");
-    if (value?.ok && !value?.artifact) messages.push("已返回文本，未识别到完整 HTML / SVG，请查看原始返回");
+    if (value?.ok && !value?.artifact && value?.expected_format === "auto") messages.push("已返回文本，未识别到完整 HTML / SVG，请查看原始返回");
+    if (value?.ok && value?.expected_format === "text") messages.push("已通过纯文本输出验收。");
     if (value?.artifact) messages.push("静态预览禁用脚本、外部资源和网络请求。");
     if (value?.raw_response_truncated) messages.push("响应原文超过展示上限，仅保存前 256K 字符");
     el("visualResultNotice").textContent = messages.join("；");
     el("visualResultNotice").hidden = !messages.length;
     el("visualResultNotice").classList.toggle("text-danger", Boolean(value?.error));
     const metrics = value ? [
-      ["状态", noText ? "无可见正文" : value.error ? "未完成" : value.truncated ? "输出不完整" : value.kind ? value.kind.toUpperCase() : "文本", value.http_status ? `HTTP ${value.http_status}` : ""],
+      ["状态", formatFailure ? "格式错误" : noText ? "无可见正文" : value.error ? "未完成" : value.truncated ? "输出不完整" : value.kind ? value.kind.toUpperCase() : "文本", value.http_status ? `HTTP ${value.http_status}` : ""],
       ["耗时", `${(value.latency_ms / 1000).toFixed(1)} s`, new Date(value.created_at * 1000).toLocaleString()],
       ["Token", value.usage?.total_tokens == null ? "上游未报告" : Number(value.usage.total_tokens).toLocaleString(), `输入 ${value.usage?.input_tokens ?? "—"} / 输出 ${value.usage?.output_tokens ?? "—"}`],
     ] : [["状态", "等待测试", ""], ["耗时", "—", ""], ["Token", "—", ""]];
     el("visualResultMetrics").innerHTML = metrics.map(([label, content, note]) => `<div><dt>${escapeHtml(label)}</dt><dd title="${escapeHtml(note)}">${escapeHtml(content)}</dd></div>`).join("");
-    if (value?.error || value && !value.artifact) setView("raw");
+    if (formatFailure && value.raw_text) setView("source");
+    else if (value?.error || formatFailure || value && !value.artifact) setView("raw");
     else setView("preview");
   }
 
@@ -231,16 +246,33 @@
 
   function applyTemplate(id) {
     el("visualTestTemplate").value = id;
-    const item = template();
-    el("visualTestPrompt").value = item?.prompt || "";
+    const item = template(), builtin = Boolean(item?.builtin);
+    el("visualTaskContract").hidden = !builtin;
+    el("visualTaskInstruction").textContent = builtin ? item.instruction || "" : "";
+    el("visualSubjectLabel").hidden = !builtin;
+    el("visualPromptLabel").hidden = builtin;
+    el("visualTestPrompt").hidden = builtin;
+    el("visualTestPrompt").required = !builtin;
+    el("visualTestSubject").required = builtin;
+    el("visualTestPrompt").value = builtin ? item.instruction || "" : item?.prompt || "";
+    if (builtin && !el("visualTestSubject").value) el("visualTestSubject").value = item.subject || "";
+    el("visualExpectedFormat").value = builtin ? item.expected_format || "svg" : item?.expected_format || "auto";
+    el("visualExpectedFormat").disabled = builtin;
     el("visualTemplateName").value = item && !item.builtin ? item.name : "";
     el("visualTemplateUpdate").hidden = !item || item.builtin;
     el("visualTemplateDelete").hidden = !item || item.builtin;
     el("visualTemplateStatus").textContent = "";
-    el("visualPromptNote").textContent = item?.builtin
-      ? "经典题目只要求生成 SVG；可临时修改，也可另存为自己的模板。"
-      : "模板仅保存在当前账号。建议要求模型输出完整 HTML 或 SVG。";
+    syncPromptNote();
   }
+
+  function syncPromptNote() {
+    const format = el("visualExpectedFormat").value;
+    const requirement = {svg: "只返回完整的 SVG 图形代码", html: "只返回完整的 HTML 文档", text: "只返回纯文本正文"}[format];
+    el("visualPromptNote").textContent = requirement
+      ? `${template()?.builtin ? "只需修改测试题材。" : ""}首次请求就会向模型发送格式要求：${requirement}。返回后由网关本地验收；无需开启格式重试。`
+      : "自动识别：按原提示词发送，不附加格式要求。返回完整的 HTML 或 SVG 时验收并预览，普通文本保留在「原始返回」。";
+  }
+  el("visualExpectedFormat").addEventListener("change", syncPromptNote);
 
   function renderTemplates(selected) {
     el("visualTestTemplate").replaceChildren(...templates.map((item) => new Option(item.name, item.id)), new Option("临时 / 新建提示词", "draft"));
@@ -249,6 +281,7 @@
 
   function syncControls() {
     for (const control of el("visualTestForm").querySelectorAll("input,textarea,select,button")) control.disabled = loading || saving || submitting;
+    el("visualExpectedFormat").disabled = Boolean(template()?.builtin) || loading || saving || submitting;
     el("visualTestClose").disabled = false;
     el("visualTestClear").disabled = busy || loading;
     syncRunControl();
@@ -259,6 +292,17 @@
       el("visualScheduleEnabled").checked = false;
       el("visualScheduleInterval").disabled = true;
       el("visualScheduleFeedback").textContent = "ChatGPT 订阅仅手动测试，不发送定时生成请求。";
+    }
+    if (station?.provider === "chatgpt") {
+      el("visualRetryFormat").checked = false;
+      el("visualRetryFormat").disabled = true;
+      el("visualRetryTransient").checked = false;
+      el("visualRetryTransient").disabled = true;
+      el("visualRetryNote").textContent = "ChatGPT 订阅每次只发送一个请求，不自动重试。";
+    } else {
+      el("visualRetryFormat").disabled = loading || saving || submitting;
+      el("visualRetryTransient").disabled = loading || saving || submitting;
+      el("visualRetryNote").textContent = "手动测试默认对上游 429 / 502 / 503 / 504 和完整但空白的响应重试一次；尊重 Retry-After。额度、鉴权、参数错误、截断和取消不重试。自动计划不进行上游繁忙重试。重试可能增加上游用量。";
     }
     el("visualTestRun").classList.toggle("is-generating", busy);
     el("visualTestForm").setAttribute("aria-busy", String(busy || loading));
@@ -314,10 +358,26 @@
   for (const button of dialog.querySelectorAll("[data-visual-config]")) button.addEventListener("click", () => setConfig(button.dataset.visualConfig));
 
   function formSettings() {
-    const settings = { model: el("visualTestModel").value, prompt: el("visualTestPrompt").value,
-      template_name: template()?.name || el("visualTemplateName").value.trim() || "临时提示词",
+    const item = template(), builtin = Boolean(item?.builtin);
+    const settings = { model: el("visualTestModel").value,
+      template_name: item?.name || el("visualTemplateName").value.trim() || "临时提示词",
       protocol: el("visualTestProtocol").value, max_output_tokens: Number(el("visualTestLimit").value),
-      reasoning_effort: el("visualTestReasoning").value };
+      reasoning_effort: el("visualTestReasoning").value,
+      expected_format: builtin ? item.expected_format || "svg" : el("visualExpectedFormat").value };
+    if (station?.provider !== "chatgpt") {
+      if (el("visualRetryFormat").checked) settings.retry_on_format_error = true;
+      if (el("visualRetryTransient").checked) settings.retry_on_transient_error = true;
+    }
+    if (builtin) {
+      settings.template_id = item.id;
+      settings.subject = el("visualTestSubject").value;
+    } else {
+      const prompt = el("visualTestPrompt").value;
+      const format = el("visualExpectedFormat").value;
+      settings.prompt = prompt;
+      settings.template_id = item && item.id !== "draft" && item.prompt === prompt
+        && (item.expected_format || "auto") === format ? item.id : "draft";
+    }
     if (station?.provider === "chatgpt") delete settings.max_output_tokens;
     return settings;
   }
@@ -325,7 +385,8 @@
   function validContent() {
     const limit = el("visualTestLimit");
     limit.setCustomValidity(Number.isSafeInteger(Number(limit.value)) && Number(limit.value) > 0 ? "" : "请填写可精确表示的正整数");
-    const invalid = [el("visualTestPrompt"), ...(station?.provider === "chatgpt" ? [] : [el("visualTestLimit")])].find(control => !control.checkValidity());
+    const content = template()?.builtin ? el("visualTestSubject") : el("visualTestPrompt");
+    const invalid = [content, ...(station?.provider === "chatgpt" ? [] : [el("visualTestLimit")])].find(control => !control.checkValidity());
     if (!invalid) return true;
     setWorkspace("config"); setConfig(invalid.id === "visualTestLimit" ? "options" : "content"); invalid.reportValidity();
     return false;
@@ -412,6 +473,8 @@
     el("visualTestProtocol").value = "auto";
     el("visualTestReasoning").value = "auto";
     el("visualTestLimit").value = "12000";
+    el("visualRetryFormat").checked = false;
+    el("visualRetryTransient").checked = station.provider !== "chatgpt";
     const models = station.probe_model_candidates || [...new Set([...(station.detected_models || []), ...(station.models || [])])];
     el("visualTestModel").replaceChildren(...models.map((model) => new Option(model, model)));
     const selected = station.generation_probe?.model || station.probe_chat_model || models[0];
@@ -436,9 +499,19 @@
         el("visualTestReasoning").value = settings.reasoning_effort || "auto";
         el("visualTestLimit").value = (latest.running || latest.schedule?.enabled) ? settings.max_output_tokens || 12000 : 12000;
         el("visualTestProtocol").value = settings.protocol || "auto";
-        const match = templates.find(item => item.prompt === settings.prompt);
+        const match = settings.template_id ? templates.find(item => item.id === settings.template_id)
+          : templates.find(item => item.prompt === settings.prompt);
         applyTemplate(match?.id || "draft");
-        el("visualTestPrompt").value = settings.prompt;
+        if (match?.builtin) el("visualTestSubject").value = settings.subject || match.subject || "";
+        else el("visualTestPrompt").value = settings.prompt || match?.prompt || "";
+        if (!match?.builtin) {
+          el("visualExpectedFormat").value = settings.expected_format || match?.expected_format || "auto";
+          syncPromptNote();
+        }
+        if (latest.running && latest.job?.state === "running" || latest.schedule?.settings) {
+          el("visualRetryFormat").checked = Boolean(settings.retry_on_format_error);
+          el("visualRetryTransient").checked = settings.retry_on_transient_error ?? true;
+        }
         if (!match) el("visualTemplateName").value = settings.template_name || "";
       }
       nextAllowed = latest.next_allowed_at || 0;
@@ -477,7 +550,9 @@
   async function saveTemplate(update) {
     const token = generation;
     const item = template();
-    const body = { name: el("visualTemplateName").value.trim(), prompt: el("visualTestPrompt").value.trim() };
+    const body = { name: el("visualTemplateName").value.trim(),
+      prompt: (template()?.builtin ? template().instruction : el("visualTestPrompt").value).trim(),
+      expected_format: template()?.builtin ? template().expected_format || "svg" : el("visualExpectedFormat").value };
     if (!body.name || !body.prompt) { el("visualTemplateStatus").textContent = "请填写模板名称与提示词"; return; }
     const button = el(update ? "visualTemplateUpdate" : "visualTemplateSave");
     button.disabled = true;
@@ -559,7 +634,7 @@
   }
   el("visualTestCopy").addEventListener("click", async () => {
     try {
-      const text = view === "raw" ? result.raw_text : result.artifact || result.raw_text;
+      const text = copyContent();
       if (navigator.clipboard?.writeText && window.isSecureContext) await navigator.clipboard.writeText(text);
       else {
         const field = document.createElement("textarea");
@@ -568,7 +643,7 @@
         try { if (!document.execCommand("copy")) throw new Error("浏览器未允许复制，请在代码页手动选择"); }
         finally { field.remove(); }
       }
-      showToast("代码已复制");
+      showToast("已复制");
     }
     catch (error) { showToast(`复制失败：${error.message}`, true); }
   });
