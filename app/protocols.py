@@ -38,6 +38,42 @@ def inference_url(cfg, path, model):
     return base + path
 
 
+def completed_result(path, obj):
+    """Evidence that a non-streaming inference endpoint actually answered."""
+    if not isinstance(obj, dict) or obj.get("error"):
+        return False
+    if path == "/responses":
+        status, output = obj.get("status"), obj.get("output")
+        if not isinstance(output, list):
+            return False
+        if status == "incomplete":
+            details = obj.get("incomplete_details")
+            return isinstance(details, dict) and details.get("reason") in ("max_output_tokens", "content_filter")
+        return status == "completed" or (status is None and any(isinstance(item, dict) and item.get("type") for item in output))
+    if path in ("/completions", "/chat/completions"):
+        choices = obj.get("choices")
+        if not isinstance(choices, list):
+            return False
+        for choice in choices:
+            if not isinstance(choice, dict):
+                continue
+            if path == "/completions" and isinstance(choice.get("text"), str):
+                return True
+            message = choice.get("message")
+            if isinstance(message, dict) and any(key in message for key in ("content", "tool_calls", "function_call", "refusal")):
+                return True
+        return False
+    if path == MESSAGES:
+        return obj.get("type") == "message" and isinstance(obj.get("content"), list)
+    if path in GEMINI_PATHS:
+        candidates = obj.get("candidates")
+        return isinstance(candidates, list) and any(isinstance(c, dict) and (c.get("content") or c.get("finishReason")) for c in candidates)
+    if path == "/embeddings":
+        data = obj.get("data")
+        return isinstance(data, list) and any(isinstance(item, dict) and isinstance(item.get("embedding"), (list, str)) for item in data)
+    return False
+
+
 def native_text(obj):
     if not isinstance(obj, dict):
         return ""

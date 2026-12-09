@@ -37,7 +37,7 @@ from .state import Registry, StationState, STATUS_DOWN
 from .stats import EventLog
 from .wire import ChatStreamToResponsesTranslator, NamespaceMemory, chat_to_responses, prepare_request
 from .health import _retry_after_seconds
-from .protocols import MESSAGES, GENERATE, STREAM_GENERATE, GEMINI_PATHS, inference_url, native_text, error_body
+from .protocols import MESSAGES, GENERATE, STREAM_GENERATE, GEMINI_PATHS, completed_result, inference_url, native_text, error_body
 from .providers import MissingOpenCodeSession, inference_headers, request_context
 from .wire import UnsupportedWireRequest
 from .model_mappings import pending_catalogs, resolve_target_stations, target_groups
@@ -66,6 +66,7 @@ class _RetryBudget:
     def __init__(self):
         self.deadline: float | None = None
         self.sent_attempts = 0
+        self.breaker_observations: set[str] = set()
 
 
 class _RequestBody(dict):
@@ -211,7 +212,7 @@ def _error_sse(message: str, path="") -> bytes:
 def _all_failed_message(attempts: list[str]) -> str:
     """Build a useful error when routing found no eligible station."""
     if not attempts:
-        return "没有可用中转站（站点可能正在冷却、限流或尚未恢复），请稍后重试"
+        return "本轮没有可用中转站"
     return f"所有 {len(attempts)} 个中转站均失败: " + " | ".join(attempts)
 
 
@@ -284,35 +285,45 @@ def _chunk_has_content(chunk: bytes) -> bool:
             return True
         if obj.get("type") == "content_block_delta":
             delta = obj.get("delta") or {}
-            if delta.get("text") or delta.get("partial_json") or delta.get("thinking"):
+            if isinstance(delta, dict) and (delta.get("text") or delta.get("partial_json") or delta.get("thinking")):
                 return True
-        if obj.get("type") == "content_block_start" and (obj.get("content_block") or {}).get("type") in ("tool_use", "server_tool_use"):
+        block = obj.get("content_block")
+        if obj.get("type") == "content_block_start" and isinstance(block, dict) and block.get("type") in ("tool_use", "server_tool_use"):
             return True
-        if obj.get("candidates"):
-            candidate = obj["candidates"][0]
-            if candidate.get("content", {}).get("parts") or candidate.get("finishReason"):
-                return True
+        candidates = obj.get("candidates")
+        if isinstance(candidates, list):
+            for candidate in candidates:
+                if isinstance(candidate, dict):
+                    content = candidate.get("content")
+                    if candidate.get("finishReason") or isinstance(content, dict) and content.get("parts"):
+                        return True
         # responses 流式事件
         if obj.get("type") == "response.output_text.delta":
             return True
         if obj.get("type") == "response.output_text.done":
             return True
+        if obj.get("type") in ("response.reasoning_summary_text.delta", "response.reasoning_text.delta",
+                               "response.refusal.delta") and obj.get("delta"):
+            return True
         if obj.get("type") in {"response.function_call_arguments.delta", "response.function_call_arguments.done",
                                "response.custom_tool_call_input.delta", "response.custom_tool_call_input.done",
                                "response.completed", "response.failed", "response.incomplete"}:
             return True
+        item = obj.get("item")
         if (obj.get("type") in {"response.output_item.added", "response.output_item.done"}
-                and (obj.get("item") or {}).get("type") in {"function_call", "custom_tool_call", "tool_search_call"}):
+                and isinstance(item, dict) and item.get("type") in {"function_call", "custom_tool_call", "tool_search_call"}):
             return True
-        # chat 流式 chunk
+        # Chat, reasoning-capable relays and legacy Completions can start with different output fields.
         choices = obj.get("choices")
-        if isinstance(choices, list) and choices:
-            delta = choices[0].get("delta")
-            if isinstance(delta, dict):
-                if delta.get("tool_calls") or delta.get("function_call"):
+        if isinstance(choices, list):
+            for choice in choices:
+                if not isinstance(choice, dict):
+                    continue
+                if choice.get("text") or choice.get("finish_reason"):
                     return True
-                content = delta.get("content")
-                if isinstance(content, str) and content:
+                delta = choice.get("delta")
+                if isinstance(delta, dict) and any(delta.get(field) for field in
+                        ("content", "refusal", "reasoning_content", "reasoning", "tool_calls", "function_call")):
                     return True
     return False
 
@@ -540,6 +551,8 @@ class _StreamUsageParser:
         self.responses_finished = False
         self.responses_terminal = False
         self.chat_finished = False
+        self.chat_choices: set[int] = set()
+        self.finished_choices: set[int] = set()
         self.gemini_candidates: set[int] = set()
         self.gemini_finished: set[int] = set()
 
@@ -578,8 +591,19 @@ class _StreamUsageParser:
                 self.responses_finished = True
             if kind in ("response.completed", "response.failed", "response.incomplete"):
                 self.responses_terminal = True
+            for position, choice in enumerate(obj.get("choices") or []):
+                if isinstance(choice, dict):
+                    index = choice.get("index", position)
+                    if isinstance(index, int):
+                        self.chat_choices.add(index)
+                        if choice.get("finish_reason"):
+                            self.finished_choices.add(index)
             for position, candidate in enumerate(obj.get("candidates") or []):
+                if not isinstance(candidate, dict):
+                    continue
                 index = candidate.get("index", position)
+                if not isinstance(index, int):
+                    continue
                 self.gemini_candidates.add(index)
                 if candidate.get("finishReason"):
                     self.gemini_finished.add(index)
@@ -613,6 +637,17 @@ class _StreamUsageParser:
         if path == MESSAGES:
             return self.messages_finished
         return path not in GEMINI_PATHS and self.chat_finished
+
+    def completed_result(self, path: str) -> bool:
+        if self.error:
+            return False
+        if path == "/responses":
+            return self.responses_terminal
+        if path == MESSAGES:
+            return self.messages_finished
+        if path in GEMINI_PATHS:
+            return bool(self.gemini_candidates) and self.gemini_candidates <= self.gemini_finished
+        return bool(self.chat_choices) and (self.chat_finished or self.chat_choices <= self.finished_choices)
 
     def _consume_line(self, line: str) -> int | None:
         if line.endswith("\r"):
@@ -698,48 +733,24 @@ async def _read_first(resp: httpx.Response, timeout: float):
 
 
 async def _read_until_content(stream_iter, timeout: float):
-    """持续读取直至出现首个内容事件。
-
-    返回 (buffered_chunks: list[bytes], content_started: bool)。
-    只消费不转发，块由调用方全部缓存用于后续透传；
-    超时/异常时由调用方按卡死处理（迭代器可能已断，需 aclose）。
-    注意：不做内部 aclose，由调用方在失败路径统一清理。
-    """
+    """Buffer pre-content frames once, within the first-content deadline."""
     buffered: list[bytes] = []
     scan = bytearray()
-    while True:
-        try:
-            chunk = await asyncio.wait_for(stream_iter.__anext__(), timeout=timeout)
-        except StopAsyncIteration:
-            return buffered, False  # 上游直接结束且无内容
-        except BaseException:
-            raise
-        buffered.append(chunk)
-        scan.extend(chunk)
-        if _chunk_has_content(bytes(scan)):
-            return buffered, True
-        # Retain only the partial event when the upstream fragments SSE frames.
-        boundary = scan.rfind(b"\n\n")
-        if boundary >= 0:
-            del scan[:boundary + 2]
-        if len(scan) > 2_000_000:
-            raise httpx.StreamError("Upstream SSE event exceeds the buffer limit")
-        # 无内容事件（created/reasoning/keepalive 等）继续等待
-    """取首个数据块（首字节）。返回 (stream_iter, first_bytes)。
-
-    stream_iter 复用于后续迭代，避免对同一响应二次调用
-    aiter_bytes() 触发 httpx 的 StreamConsumed。
-    超时或异常时内部负责关闭迭代器后重新抛出。
-    """
-    stream_iter = resp.aiter_bytes()
-    try:
-        first = await asyncio.wait_for(stream_iter.__anext__(), timeout=timeout)
-    except StopAsyncIteration:
-        first = b""  # 空流
-    except BaseException:
-        await stream_iter.aclose()
-        raise
-    return stream_iter, first
+    buffered_size = 0
+    async with asyncio.timeout(timeout):
+        async for chunk in stream_iter:
+            buffered.append(chunk)
+            buffered_size += len(chunk)
+            scan.extend(chunk)
+            if _chunk_has_content(bytes(scan)):
+                return buffered, True
+            if buffered_size > 2_000_000:
+                raise httpx.RemoteProtocolError("上游首个内容事件前的缓冲超过大小限制")
+            # A fragmented event needs its preceding bytes on the next read.
+            boundary = scan.rfind(b"\n\n")
+            if boundary >= 0:
+                del scan[:boundary + 2]
+    return buffered, False
 
 
 class OpenAIProxy:
@@ -830,7 +841,7 @@ class OpenAIProxy:
             until = max(st.quota_resume_at, st.rate_limit_until,
                         st.recovery_attempt_at + max(1.0, self.gateway.cool_down))
             if st.status == STATUS_DOWN:
-                until = max(until, st.down_since + self.gateway.cool_down)
+                until = max(until, st.breaker_until(self.gateway))
             waits.append(max(1, math.ceil(until - now)))
         response = _error_response(
             429, "匹配渠道受上游用量限制，正在等待恢复或验证；请按 Retry-After 稍后重试",
@@ -890,6 +901,41 @@ class OpenAIProxy:
         names = resolve_target_stations(self.registry.states, mapping, path)
         return [st for name, st in self.registry.states.items()
                 if name in names or st.supports_model(model, path)]
+
+    def _admission_summary(self, model, path, mapping):
+        stations = (self._mapping_matching_states(mapping, model, path) if mapping else
+                    [st for st in self.registry.states.values() if st.supports_model(model, path)])
+        reasons = []
+        waits = []
+        for st in stations:
+            if not st.enabled:
+                continue
+            reason = self.router.unavailable_reason(st)
+            if not reason:
+                return "", 0
+            if reason == "站点正在熔断冷却":
+                cause = f"HTTP {st.breaker_status_code}" if st.breaker_status_code else "连接或读取失败"
+                reason += f"（{cause}）"
+            reasons.append(f"[{st.cfg.name}] {reason}")
+            origin = self.registry.ensure_origin_limiter(st)
+            until = max(st.breaker_until(self.gateway), st.rate_limit_until, st.quota_resume_at,
+                        origin.cooldown_until if origin.covers(st) else 0)
+            if st.status == STATUS_DOWN or st.native_usage_limited:
+                until = max(until, st.recovery_attempt_at + max(1.0, self.gateway.cool_down))
+            waits.append(max(0, math.ceil(until - time.time())))
+        return " | ".join(reasons[:12]), min(waits, default=0)
+
+    def _round_failure(self, model, path, mapping, attempts, skipped, sent_attempts):
+        wait = 0
+        detail = " | ".join(skipped)
+        if not sent_attempts:
+            blocked, wait = self._admission_summary(model, path, mapping)
+            detail = blocked or detail
+        message = _all_failed_message(attempts)
+        response = _error_response(502, message + ("；跳过: " + detail if detail else ""))
+        if wait:
+            response.headers["Retry-After"] = str(wait)
+        return _annotate_attempts(response, sent_attempts)
 
     def _mapping_precondition_error(self, mapping, model, path):
         matching = self._mapping_matching_states(mapping, model, path)
@@ -967,12 +1013,13 @@ class OpenAIProxy:
                 return True
             await asyncio.sleep(min(remaining, 0.1))
 
-    @staticmethod
-    def _retry_timeout_response(limit: float) -> JSONResponse:
-        return _error_response(
-            502,
-            f"重试总时限 {limit:g} 秒已到期，所有可用中转站仍未恢复",
-        )
+    def _retry_timeout_response(self, limit: float, model, path, mapping) -> JSONResponse:
+        detail, wait = self._admission_summary(model, path, mapping)
+        message = f"重试总时限 {limit:g} 秒已到期"
+        response = _error_response(502, f"{message}。{detail}" if detail else message)
+        if wait:
+            response.headers["Retry-After"] = str(wait)
+        return response
 
     @staticmethod
     def _client_disconnected_response() -> JSONResponse:
@@ -989,7 +1036,7 @@ class OpenAIProxy:
             False,
             0,
             _response_error_message(response),
-            attempts=max(1, attempts),
+            attempts=attempts,
             client_ip=client_ip,
         )
         response._zg_failure_recorded = True  # type: ignore[attr-defined]
@@ -1067,7 +1114,7 @@ class OpenAIProxy:
             remaining = None if deadline is None else deadline - time.monotonic()
             if remaining is not None and remaining <= 0:
                 return failure(
-                    model, self._retry_timeout_response(max_retry_seconds), total_attempts)
+                    model, self._retry_timeout_response(max_retry_seconds, model, path, mapping), total_attempts)
             try:
                 forward = (self._forward_stream(path, body, model, client_ip, client_headers,
                                                 mapping=mapping) if stream
@@ -1079,9 +1126,9 @@ class OpenAIProxy:
                     result, has_transient = await asyncio.wait_for(forward, remaining)
             except asyncio.TimeoutError:
                 return failure(
-                    model, self._retry_timeout_response(max_retry_seconds),
+                    model, self._retry_timeout_response(max_retry_seconds, model, path, mapping),
                     max(total_attempts, body.retry_budget.sent_attempts))
-            total_attempts += getattr(result, "_zg_attempts", 0)
+            total_attempts = max(total_attempts + getattr(result, "_zg_attempts", 0), body.retry_budget.sent_attempts)
             if result.status_code == 502:
                 # A trial may just have renewed the usage wait, or another
                 # real request may have acquired the single recovery permit.
@@ -1101,7 +1148,7 @@ class OpenAIProxy:
                             if remaining is not None and remaining <= 0:
                                 return failure(
                                     model,
-                                    self._retry_timeout_response(max_retry_seconds),
+                                    self._retry_timeout_response(max_retry_seconds, model, path, mapping),
                                     total_attempts,
                                 )
                             forward = self._forward_json(path, degraded, model, client_ip, client_headers,
@@ -1113,11 +1160,12 @@ class OpenAIProxy:
                         except asyncio.TimeoutError:
                             return failure(
                                 model,
-                                self._retry_timeout_response(max_retry_seconds),
+                                self._retry_timeout_response(max_retry_seconds, model, path, mapping),
                                 max(total_attempts, body.retry_budget.sent_attempts),
                             )
-                        if getattr(result, "status_code", 0) != 400:
-                            return result
+                        total_attempts = max(total_attempts, body.retry_budget.sent_attempts)
+                if result.status_code >= 400:
+                    return failure(model, result, total_attempts)
                 return result
             if not has_transient:
                 return failure(
@@ -1136,7 +1184,7 @@ class OpenAIProxy:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return failure(
-                        model, self._retry_timeout_response(max_retry_seconds), total_attempts)
+                        model, self._retry_timeout_response(max_retry_seconds, model, path, mapping), total_attempts)
                 delay = min(delay, remaining)
             if not await self._wait_for_retry(request, delay):
                 return self._client_disconnected_response()
@@ -1182,16 +1230,24 @@ class OpenAIProxy:
             st.cfg.name, 0,
             "网关本地连接池已重置，本次请求未计入站点故障，请重试",
             retryable=True,
+            code="local_pool_timeout",
         )
 
     def _record_request_failure(self, st: StationState, err: UpstreamError, *, breaker_revision=None,
-                                origin_recovery=False, **evidence):
+                                origin_recovery=False, origin_epoch=None, retry_budget=None, **evidence):
         st.record_failure(err, **evidence)
-        if evidence.get('signature') is not None and evidence['signature'] != st.connection_signature():
+        signature = st.connection_signature()
+        if evidence.get('signature') is not None and evidence['signature'] != signature:
             return
-        if (err.retryable and not err.deterministic and not err.quota and err.status_code != 429
-                and st.mark_transient_failure(err, self.gateway, source='request', revision=breaker_revision)):
-            self.registry.note_origin_failure(st, err, recovery_trial=origin_recovery)
+        if retry_budget is not None and err.trips_breaker:
+            if signature in retry_budget.breaker_observations and st.status != STATUS_DOWN and not origin_recovery:
+                return
+            # Even when a concurrent permit already counted this failure, the
+            # request has seen it. Its next round is not independent evidence.
+            retry_budget.breaker_observations.add(signature)
+        counted = st.mark_transient_failure(err, self.gateway, source='request', revision=breaker_revision)
+        if counted or origin_recovery:
+            self.registry.note_origin_failure(st, err, recovery_trial=origin_recovery, epoch=origin_epoch)
 
     def _handle_failure(self, st: StationState, err: UpstreamError, retry_after: str | None = None, **evidence) -> UpstreamError:
         """记录失败并按计费策略处理，返回 err 供调用方判断是否继续换站/重试。
@@ -1328,7 +1384,8 @@ class OpenAIProxy:
                 has_transient = True  # 下一轮可能不忙
                 continue
             failure_evidence = dict(model=model, path=target_path, stream=False, signature=signature,
-                                    breaker_revision=permit.breaker_revision, origin_recovery=permit.origin_recovery)
+                                    breaker_revision=permit.breaker_revision, origin_recovery=permit.origin_recovery,
+                                    origin_epoch=permit.origin_epoch, retry_budget=getattr(body, "retry_budget", None))
             sent_attempts += 1
             if hasattr(body, 'retry_budget'):
                 body.retry_budget.sent_attempts += 1
@@ -1362,6 +1419,8 @@ class OpenAIProxy:
                         try:
                             stream_iter, first = await _read_first(
                                 resp, timeout=self.gateway.first_byte_timeout)
+                        except httpx.PoolTimeout:
+                            raise  # Handled by the outer local-pool recovery path.
                         except (asyncio.TimeoutError, httpx.TimeoutException):
                             await _shielded_close(resp, self.registry)
                             err = first_byte_error(st.cfg.name)
@@ -1372,7 +1431,7 @@ class OpenAIProxy:
                             continue
                         except httpx.TransportError as e:
                             await _shielded_close(resp, self.registry)
-                            err = connect_error(st.cfg.name, type(e).__name__)
+                            err = connect_error(st.cfg.name, e)
                             self._record_request_failure(st, err, **failure_evidence)
                             route_error = str(err)
                             attempts.append(str(err))
@@ -1384,11 +1443,14 @@ class OpenAIProxy:
                             chunks = [first] if first else []
                             async for chunk in stream_iter:
                                 chunks.append(chunk)
-                        except (httpx.TimeoutException, httpx.TransportError) as e:
+                        except httpx.PoolTimeout:
+                            await stream_iter.aclose()
+                            raise
+                        except httpx.TransportError as e:
                             await stream_iter.aclose()
                             await _shielded_close(resp, self.registry)
-                            err = timeout_error(st.cfg.name,
-                                                f"读取中断: {type(e).__name__}")
+                            err = (timeout_error(st.cfg.name, f"读取中断: {type(e).__name__}")
+                                   if isinstance(e, httpx.TimeoutException) else connect_error(st.cfg.name, e))
                             self._record_request_failure(st, err, **failure_evidence)
                             route_error = str(err)
                             attempts.append(str(err))
@@ -1419,9 +1481,25 @@ class OpenAIProxy:
                             route_error = str(err)
                             if err.code == INVALID_ENCRYPTED_CONTENT:
                                 return _encrypted_history_response(err, sent_attempts), False
+                            if not err.retryable:
+                                return _annotate_attempts(_error_response(err.status_code or 400, err.message,
+                                                          "invalid_request_error"), sent_attempts), False
                             attempts.append(str(err))
                             has_transient |= not err.deterministic
                             continue
+                        # ChatGPT's forced SSE was already checked for response.completed above.
+                        if (permit.recovery or permit.origin_recovery) and st.cfg.provider != "chatgpt":
+                            try:
+                                result = json.loads(body_bytes)
+                            except (ValueError, UnicodeDecodeError):
+                                result = None
+                            if not completed_result(target_path, result):
+                                err = UpstreamError(st.cfg.name, 502, "恢复验证未收到该协议的完整响应")
+                                self._record_request_failure(st, err, **failure_evidence)
+                                route_error = str(err)
+                                attempts.append(route_error)
+                                has_transient = True
+                                continue
                         if target_path == '/responses':
                             try:
                                 self.namespace_memory.remember_response(json.loads(body_bytes))
@@ -1436,16 +1514,24 @@ class OpenAIProxy:
                                 body_bytes = json.dumps(
                                     (mapped_chat_to_responses if choice.mapped else chat_to_responses)(obj, model),
                                     ensure_ascii=False).encode("utf-8")
-                            except (ValueError, TypeError, KeyError):
+                            except UnsupportedWireRequest as exc:
+                                err = UpstreamError(st.cfg.name, 422, str(exc), deterministic=True, code="unsupported_tool_type")
+                                self._record_request_failure(st, err, **failure_evidence)
+                                route_error = str(err)
+                                attempts.append(route_error)
+                                continue
+                            except (ValueError, TypeError, KeyError, IndexError, AttributeError):
                                 route_error = '上游响应不符合协议，无法转换'
                                 self._record_request_failure(st, connect_error(st.cfg.name, route_error),
                                                              **failure_evidence)
                                 attempts.append(f'[{st.cfg.name}] {route_error}')
                                 has_transient = True
                                 continue
-                        st.record_success(latency / 1000, switched=switched, model=model, path=target_path, signature=signature, quota_revision=permit.quota_revision)
+                        st.record_success(latency / 1000, switched=switched, model=model, path=target_path,
+                                          signature=signature, quota_revision=permit.quota_revision,
+                                          breaker_revision=permit.breaker_revision)
                         self.eventlog.add(st.cfg.name, model, True, latency,
-                                          detail, attempts=len(attempts) + 1,
+                                          detail, attempts=body.retry_budget.sent_attempts if hasattr(body, 'retry_budget') else sent_attempts,
                                           client_ip=client_ip, route_id=route_id, **log_mapping,
                                           **(usage.as_kwargs() if usage else {
                                               "tokens": tokens}))
@@ -1499,8 +1585,8 @@ class OpenAIProxy:
                 route_error = str(err)
                 attempts.append(str(err))
                 has_transient = True
-            except httpx.TransportError as e:
-                err = connect_error(st.cfg.name, type(e).__name__)
+            except (httpx.TransportError, httpx.DecodingError) as e:
+                err = connect_error(st.cfg.name, e)
                 self._record_request_failure(st, err, **failure_evidence)
                 route_error = str(err)
                 attempts.append(str(err))
@@ -1516,10 +1602,7 @@ class OpenAIProxy:
 
         if local_errors and not attempts and not has_transient:
             return (_error_response(400, local_errors[0], "invalid_request_error"), False)
-        msg = _all_failed_message(attempts)
-        if skipped:
-            msg += "；跳过: " + " | ".join(skipped)
-        response = _annotate_attempts(_error_response(502, msg), sent_attempts)
+        response = self._round_failure(requested_model, path, mapping, attempts, skipped, sent_attempts)
         return (response, has_transient)
 
     # ------------------------------------------------------------------
@@ -1582,7 +1665,8 @@ class OpenAIProxy:
                 continue
 
             failure_evidence = dict(model=model, path=target_path, stream=True, signature=signature,
-                                    breaker_revision=permit.breaker_revision, origin_recovery=permit.origin_recovery)
+                                    breaker_revision=permit.breaker_revision, origin_recovery=permit.origin_recovery,
+                                    origin_epoch=permit.origin_epoch, retry_budget=getattr(body, "retry_budget", None))
             sent_attempts += 1
             if hasattr(body, 'retry_budget'):
                 body.retry_budget.sent_attempts += 1
@@ -1628,7 +1712,7 @@ class OpenAIProxy:
                         has_transient = True
                         continue
                     except httpx.TransportError as e:
-                        err = connect_error(st.cfg.name, type(e).__name__)
+                        err = connect_error(st.cfg.name, e)
                         self._record_request_failure(st, err, **failure_evidence)
                         route_error = str(err)
                         attempts.append(str(err))
@@ -1656,6 +1740,9 @@ class OpenAIProxy:
                     try:
                         buffered, has_content = await _read_until_content(
                             stream_iter, timeout=self.gateway.first_token_timeout)
+                    except httpx.PoolTimeout:
+                        await stream_iter.aclose()
+                        raise
                     except (asyncio.TimeoutError, httpx.TimeoutException):
                         await stream_iter.aclose()
                         err = first_byte_error(st.cfg.name)
@@ -1666,7 +1753,7 @@ class OpenAIProxy:
                         continue
                     except httpx.TransportError as e:
                         await stream_iter.aclose()
-                        err = connect_error(st.cfg.name, type(e).__name__)
+                        err = connect_error(st.cfg.name, e)
                         self._record_request_failure(st, err, **failure_evidence)
                         route_error = str(err)
                         attempts.append(str(err))
@@ -1689,6 +1776,20 @@ class OpenAIProxy:
                         attempts.append(str(err))
                         has_transient |= not err.deterministic
                         continue
+                    verify_completion = permit.recovery or permit.origin_recovery
+                    if verify_completion and not has_content:
+                        # EOF before commit: an empty stream/login page can still fail over.
+                        prefix = _StreamUsageParser()
+                        for chunk in buffered:
+                            prefix.feed(chunk)
+                        prefix.finish()
+                        if not prefix.completed_result(target_path):
+                            err = UpstreamError(st.cfg.name, 502, "恢复验证未收到完整的流式响应")
+                            self._record_request_failure(st, err, **failure_evidence)
+                            route_error = str(err)
+                            attempts.append(route_error)
+                            has_transient = True
+                            continue
 
                 # ===== 已提交：开始透传（此后不可切换） =====
                 latency = (time.perf_counter() - t0) * 1000
@@ -1704,7 +1805,7 @@ class OpenAIProxy:
                 detail = "流式成功" + (f" (经{len(attempts)}次切换)" if switched else "")
                 event_time = self.eventlog.add(
                     st.cfg.name, model, True, latency,
-                    detail, attempts=len(attempts) + 1,
+                    detail, attempts=body.retry_budget.sent_attempts if hasattr(body, 'retry_budget') else sent_attempts,
                     ttft_ms=ttft_ms, client_ip=client_ip, route_id=route_id, **log_mapping)
                 st.note_upstream(resp.headers, None, model)  # Juice: 上游头家族（流式）
                 self.registry.note_fingerprint(st, model, stream_text(first))
@@ -1718,6 +1819,10 @@ class OpenAIProxy:
                 registry = self.registry
                 router = self.router
                 usage_parser = _StreamUsageParser()
+                needs_subscription_completion = verify_completion and st.cfg.provider == "chatgpt"
+                translator = ((MappedStreamTranslator if choice.mapped else ChatStreamToResponsesTranslator)(model)
+                              if adapter == ("r2c",) else None)
+                transport_failure = None
                 stream_outcome = 'cancelled'
                 stream_error = 'client_stream_closed'
 
@@ -1727,16 +1832,24 @@ class OpenAIProxy:
                     # frame parsed before that yield rather than socket EOF.
                     if usage_parser.error:
                         outcome, error = 'stream_error', usage_parser.error
-                    elif usage_parser.terminal(target_path):
+                    elif needs_subscription_completion and usage_parser.responses_terminal and not usage_parser.responses_finished:
+                        outcome, error = 'failed', '订阅恢复验证未收到 response.completed'
+                    elif usage_parser.terminal(target_path) and (not verify_completion or usage_parser.completed_result(target_path)):
                         outcome, error = 'success', ''
                     elif stream_outcome != 'cancelled':
                         outcome, error = stream_outcome, stream_error
                     if outcome == 'success':
                         st.record_success(latency / 1000, model=model, path=target_path, stream=True,
-                                          counted=True, signature=signature, quota_revision=permit.quota_revision)
+                                          counted=True, signature=signature, quota_revision=permit.quota_revision,
+                                          breaker_revision=permit.breaker_revision)
                     elif outcome == 'stream_error':
-                        err = (classify_error(st.cfg.name, 200, usage_parser.error_payload)
-                               if usage_parser.error_payload else connect_error(st.cfg.name, error))
+                        if usage_parser.error_payload:
+                            err = classify_error(st.cfg.name, 200, usage_parser.error_payload)
+                        elif getattr(translator, "error_code", "") in ("content_policy_violation", "unsupported_tool_type"):
+                            err = UpstreamError(st.cfg.name, 422, error, retryable=False, deterministic=True,
+                                                code=translator.error_code)
+                        else:
+                            err = transport_failure or UpstreamError(st.cfg.name, 502, error)
                         self._handle_failure(st, err, retry_after=resp.headers.get('retry-after'),
                                              counted=True, switched=False, **failure_evidence)
                     usage = usage_parser.last
@@ -1753,9 +1866,7 @@ class OpenAIProxy:
                 async def gen(resp=resp, st=st, prefetch=buffered,
                               stream_iter=stream_iter, route_id=route_id,
                               adapter=adapter, model=model):
-                    nonlocal stream_outcome, stream_error
-                    translator = ((MappedStreamTranslator if choice.mapped else ChatStreamToResponsesTranslator)(model)
-                                  if adapter == ("r2c",) else None)
+                    nonlocal stream_outcome, stream_error, transport_failure
                     namespace_scanner = _NamespaceStreamScanner(self.namespace_memory) if target_path == '/responses' else None
                     pending_read = None
                     try:
@@ -1778,8 +1889,12 @@ class OpenAIProxy:
                                 if pending_read is None:
                                     pending_read = asyncio.ensure_future(stream_iter.__anext__())
                                     lease.pending_read = pending_read
-                                chunk = await asyncio.wait_for(
-                                    asyncio.shield(pending_read), timeout=keepalive or None)
+                                if keepalive:
+                                    done, _ = await asyncio.wait((pending_read,), timeout=keepalive)
+                                    if not done:
+                                        yield b": keep-alive\n\n"
+                                        continue
+                                chunk = await asyncio.shield(pending_read)
                                 pending_read = None
                                 lease.pending_read = None
                                 if namespace_scanner:
@@ -1801,7 +1916,7 @@ class OpenAIProxy:
                                 if namespace_scanner:
                                     namespace_scanner.finish()
                                 usage_parser.finish()
-                                incomplete = (
+                                incomplete = (verify_completion and not usage_parser.completed_result(target_path) or
                                     st.cfg.provider == "chatgpt" and not usage_parser.responses_finished
                                     or
                                     target_path == MESSAGES and not usage_parser.messages_finished
@@ -1821,18 +1936,19 @@ class OpenAIProxy:
                                 if tail:
                                     yield tail
                                 break
-                            except asyncio.TimeoutError:
-                                # SSE 保活：长流无事件时发注释行，防止客户端空闲超时
-                                if keepalive:
-                                    yield b": keep-alive\n\n"
                     except asyncio.CancelledError:
                         stream_outcome = "cancelled"
                         stream_error = "client_cancelled"
                         raise
-                    except (httpx.TransportError, httpx.StreamError) as e:
+                    except httpx.PoolTimeout:
+                        stream_outcome = "failed"
+                        stream_error = self._local_pool_error(st, client).message
+                        yield _error_sse(stream_error, path)
+                    except (TimeoutError, httpx.TransportError, httpx.DecodingError, httpx.StreamError) as e:
                         # 流中途断开：SSE 协议下无法切换，补发错误事件
                         stream_outcome = "stream_error"
-                        stream_error = type(e).__name__
+                        transport_failure = connect_error(st.cfg.name, e)
+                        stream_error = transport_failure.message
                         yield _error_sse(
                             f"上游 {st.cfg.name} 流中断: {type(e).__name__}", path)
                     finally:
@@ -1864,8 +1980,8 @@ class OpenAIProxy:
                 route_error = str(err)
                 attempts.append(str(err))
                 has_transient = True
-            except httpx.TransportError as e:
-                err = connect_error(st.cfg.name, type(e).__name__)
+            except (httpx.TransportError, httpx.DecodingError) as e:
+                err = connect_error(st.cfg.name, e)
                 self._record_request_failure(st, err, **failure_evidence)
                 route_error = str(err)
                 attempts.append(str(err))
@@ -1883,8 +1999,5 @@ class OpenAIProxy:
         # ---- 全部失败 ----
         if local_errors and not attempts and not has_transient:
             return (_error_response(400, local_errors[0], "invalid_request_error"), False)
-        msg = _all_failed_message(attempts)
-        if skipped:
-            msg += "；跳过: " + " | ".join(skipped)
-        response = _annotate_attempts(_error_response(502, msg), sent_attempts)
+        response = self._round_failure(requested_model, path, mapping, attempts, skipped, sent_attempts)
         return (response, has_transient)

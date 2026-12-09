@@ -14,7 +14,7 @@ from app.config import GatewayConfig, StationConfig
 from app.errors import UpstreamError
 from app.proxy import OpenAIProxy
 from app.router import Router
-from app.state import Registry, STATUS_DOWN
+from app.state import Registry, StationState, STATUS_DOWN
 from app.stats import EventLog
 
 
@@ -91,12 +91,12 @@ class OriginAdmissionTests(unittest.IsolatedAsyncioTestCase):
             station.status = STATUS_DOWN
             station.down_since = 0.0
             station.recovery_attempt_at = 0.0
-        alias.status = STATUS_DOWN
-        alias.down_since = 0.0
-        alias.recovery_attempt_at = 0.0
         first = await self.router.acquire(a)
         self.assertIsNotNone(first)
-        self.assertEqual(self.router.unavailable_reason(alias), "此凭据正在恢复验证")
+        for status in ("up", STATUS_DOWN):
+            alias.status = status
+            self.assertEqual(self.router.unavailable_reason(alias), "此凭据正在恢复验证")
+            self.assertIsNone(await self.router.acquire(alias))
         self.assertIsNone(await self.router.acquire(a))
         second = await self.router.acquire(b)
         self.assertIsNotNone(second)
@@ -222,6 +222,62 @@ class OriginAdmissionTests(unittest.IsolatedAsyncioTestCase):
         for station in (a, b, a, b):
             self.registry.note_origin_failure(station, error)
         self.assertFalse(limiter.recovery_required)
+
+    async def test_half_open_backoff_persists_caps_and_resets_after_success(self):
+        a = self.registry.get("key-a")
+        self.gateway.fail_threshold, self.gateway.cool_down = 1, 60
+        err = UpstreamError("a", 503, "unavailable")
+        with patch("app.state.time.time", return_value=10000) as clock:
+            for seconds in (60, 120, 240, 240):
+                self.assertTrue(a.mark_transient_failure(err, self.gateway))
+                until = clock.return_value + seconds
+                self.assertEqual(a.breaker_until(self.gateway), until)
+                self.assertFalse(a.mark_transient_failure(err, self.gateway))
+                copy = StationState(a.cfg)
+                copy.restore_durable(a.durable_view())
+                self.assertEqual(copy.breaker_until(self.gateway), until)
+                self.assertIsNone(await self.router.acquire(a))
+                clock.return_value = until
+            trial = await self.router.acquire(a)
+            self.assertTrue(trial.recovery)
+            self.assertIsNone(await self.router.acquire(a))
+            a.record_success(.2, breaker_revision=trial.breaker_revision)
+            self.router.release(a, trial, "success")
+            self.assertEqual((a.status, a.consecutive_failures, a.breaker_backoff_step), ("up", 0, 0))
+            a.mark_transient_failure(err, self.gateway)
+            self.assertEqual(a.breaker_until(self.gateway), clock.return_value + 60)
+
+    async def test_stale_success_cannot_clear_new_station_or_origin_breaker(self):
+        a, b = self.registry.states.values()
+        self.gateway.fail_threshold = 1
+        old = await self.router.acquire(a)
+        err = UpstreamError("a", 503, "unavailable")
+        a.mark_transient_failure(err, self.gateway)
+        self.registry.note_origin_failure(a, err)
+        self.registry.note_origin_failure(b, err)
+        limiter = self.registry.ensure_origin_limiter(a)
+        self.assertTrue(limiter.recovery_required)
+        a.record_success(.1, breaker_revision=old.breaker_revision)
+        self.router.release(a, old, "success")
+        self.assertEqual(a.status, STATUS_DOWN)
+        self.assertTrue(limiter.recovery_required)
+        limiter.cooldown_until = time.time() - 1
+        trial = await self.router.acquire(b)
+        self.router.release(b, trial, "cancelled")
+        self.assertTrue(limiter.recovery_required)
+        self.assertGreater(limiter.cooldown_until, time.time())
+        rows = self.registry.snapshot()["stations"]
+        self.assertTrue(all(row["protection"]["shared"]["until"] == limiter.cooldown_until for row in rows))
+        self.assertTrue(all(row["rank"] is None for row in rows))
+
+    async def test_sparse_failures_do_not_accumulate_on_idle_channel(self):
+        a = self.registry.get("key-a")
+        err = UpstreamError("a", 503, "unavailable")
+        with patch("app.state.time.time", return_value=10000) as clock:
+            for _ in range(4):
+                a.mark_transient_failure(err, self.gateway)
+                clock.return_value += 301
+            self.assertEqual((a.consecutive_failures, a.status), (1, "up"))
 
     async def test_transient_failures_trip_one_shared_breaker_and_probe_once(self) -> None:
         a = self.registry.get("key-a")

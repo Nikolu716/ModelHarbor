@@ -129,7 +129,7 @@ def chat_to_responses(obj, model):
                        'status': 'completed', 'content': [{'type': 'refusal', 'refusal': message['refusal']}]})
     for call in message.get('tool_calls') or []:
         if call.get('type') != 'function':
-            raise ValueError('上游返回了无法转换的工具调用')
+            raise UnsupportedWireRequest('上游返回了无法转换的工具调用')
         output.append({'id': 'fc_' + uuid.uuid4().hex, 'type': 'function_call', 'status': 'completed',
                        'call_id': call['id'], 'name': call['function']['name'], 'arguments': call['function']['arguments']})
     result = {'id': 'resp_' + uuid.uuid4().hex, 'object': 'response', 'status': 'completed',
@@ -153,6 +153,7 @@ class ChatStreamToResponsesTranslator:
         self.reason = None
         self.usage = None
         self.error = ''
+        self.error_code = 'upstream_stream_error'
         self.sequence = 0
         self.output = []
         self.text_index = None
@@ -207,6 +208,7 @@ class ChatStreamToResponsesTranslator:
         delta = choice.get('delta') or {}
         if delta.get('refusal'):
             self.error = '上游拒绝了此请求'
+            self.error_code = 'content_policy_violation'
             return out + self.complete()
         if delta.get('content'):
             if self.text_index is None:
@@ -226,6 +228,8 @@ class ChatStreamToResponsesTranslator:
             if index not in self.tools:
                 if not call.get('id') or call.get('type', 'function') != 'function':
                     self.error = '上游工具调用缺少 ID 或类型不受支持'
+                    if call.get('type', 'function') != 'function':
+                        self.error_code = 'unsupported_tool_type'
                     return out + self.complete()
                 self.tools[index] = len(self.output)
                 item = {'id': 'fc_' + uuid.uuid4().hex, 'type': 'function_call', 'status': 'in_progress',
@@ -253,7 +257,7 @@ class ChatStreamToResponsesTranslator:
             out += self.emit('response.created', response=self.response('in_progress'))
         if self.error:
             resp = self.response('failed')
-            resp['error'] = {'code': 'upstream_stream_error', 'message': self.error}
+            resp['error'] = {'code': self.error_code, 'message': self.error}
             return out + self.emit('response.failed', response=resp)
         incomplete = self.reason in ('length', 'content_filter')
         for index, item in enumerate(self.output):

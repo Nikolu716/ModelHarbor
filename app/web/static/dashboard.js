@@ -255,6 +255,13 @@ function statusInfo(station) {
   const recovery = window.ModelHarborRecovery.view(station);
   if (recovery) return { className: "quota", label: recovery.label, detail: recovery.detail, reason: recovery.diagnostic };
   if (station.quota_exhausted) return { className: "quota", label: station.provider === "chatgpt" ? "订阅接入受限" : "配额保护", detail: station.provider === "chatgpt" ? quotaRecoveryHint(station) : protection.reason || station.quota_error || "上游报告额度不可用" };
+  if (protection.shared) {
+    const wait = Math.max(0, Math.ceil(finiteNumber(protection.shared.until) - now));
+    if (wait) return { className: "down", label: `共享上游冷却 · ${wait} 秒`,
+      detail: "该上游的多个凭据均已连续失败，到期后放行一次业务请求验证", reason: protection.reason };
+    return { className: "cooling", label: protection.shared.inflight ? "共享上游验证中" : "共享上游待验证",
+      detail: protection.shared.inflight ? "正在等待上游完成该请求" : "等待一个符合路由条件的业务请求", reason: protection.reason };
+  }
   if (protection.recovery_inflight) return {className: "cooling", label: "恢复验证中",
     detail: "正在等待一次验证的完整响应，其他请求暂不进入此渠道", reason: protection.reason};
   if (protection.kind === "rate_limited" && remaining > 0 || finiteNumber(station.rate_limit_until) > now) {
@@ -264,8 +271,10 @@ function statusInfo(station) {
       reason: protection.reason };
   }
   if (protection.kind === "breaker" && remaining > 0 || station.status === "down" && !until) {
+    const threshold = protection.threshold ? `，阈值 ${protection.threshold} 次` : "";
+    const cooldown = protection.cooldown_seconds ? ` · 本轮冷却 ${protection.cooldown_seconds} 秒` : "";
     return { className: "down", label: `熔断${remaining ? ` · ${remaining} 秒` : ""}`,
-      detail: `网关保护 · 连续 ${protection.failure_count ?? station.consecutive_failures ?? 0} 次故障 · 最近 ${code}（${source}）`,
+      detail: `${source} · ${code} · 连续 ${protection.failure_count ?? station.consecutive_failures ?? 0} 次故障${threshold}${cooldown}`,
       reason: protection.reason || station.last_error };
   }
   if (["breaker", "recovering"].includes(protection.kind) || ["cooling", "recovering"].includes(station.status)) {
@@ -839,7 +848,7 @@ function stationActions(station) {
     action = station.provider === "chatgpt" ? "subscription-usage" : "reset";
     label = station.provider === "chatgpt" ? "查看限制" : "检查额度";
     title = station.provider === "chatgpt" ? "查看官方用量与限制原因，或手动验证一次；打开详情不发送生成请求" : "按站点策略验证额度恢复；生成检查可能产生用量";
-  } else if (kind === "recovering" && !go) {
+  } else if (kind === "recovering" && !go && !station.protection?.shared) {
     action = station.provider === "chatgpt" ? "subscription-usage" : "generation-probe"; label = "验证恢复";
     title = station.provider === "chatgpt"
       ? "查看故障原因并确认手动验证一次；打开详情不发送生成请求"
@@ -1201,7 +1210,7 @@ function renderEvents(data) {
       <td class="event-model" title="${escapeHtml(event.requested_model ? event.requested_model + ' → ' + event.model : event.model || '-')}">${event.requested_model ? `<span class="mapped-request-model">${escapeHtml(event.requested_model)} →</span>` : ''}${escapeHtml(event.model || "-")}</td>
       <td class="event-result ${event.ok ? "text-ok" : "text-danger"}">${event.ok ? "成功" : "失败"}</td>
       <td class="event-latency">${Number.isFinite(latency) && latency > 0 ? `${(latency / 1000).toFixed(2)}s` : "-"}</td>
-      <td class="event-detail" title="${escapeHtml(detail)}">${escapeHtml(detail)}${attempt > 1 ? ` <span class="attempt-count">(${attempt} 次尝试)</span>` : ""}</td>
+      <td class="event-detail" title="${escapeHtml(detail)}">${escapeHtml(detail)}${attempt === 0 ? ' <span class="attempt-count">未调用上游</span>' : attempt > 1 ? ` <span class="attempt-count">(${attempt} 次尝试)</span>` : ""}</td>
     </tr>`;
   }).join("") || '<tr><td colspan="7" class="empty-cell">暂无事件</td></tr>';
   $("eventPageInfo").textContent = `第 ${formatCount(page)} / ${formatCount(pages)} 页`;

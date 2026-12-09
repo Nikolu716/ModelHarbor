@@ -103,6 +103,11 @@ class GatewayConfig:
                 raise ValueError(f"gateway.{name} must be a finite number >= 0")
             return float(value)
 
+        if isinstance(cfg.fail_threshold, bool) or not isinstance(cfg.fail_threshold, int) or cfg.fail_threshold < 1:
+            raise ValueError("gateway.fail_threshold must be a positive integer")
+        cfg.cool_down = non_negative_number(cfg.cool_down, "cool_down")
+        cfg.rate_limit_cooldown = non_negative_number(cfg.rate_limit_cooldown, "rate_limit_cooldown")
+
         if not isinstance(cfg.generation_probe_enabled, bool):
             raise ValueError("gateway.generation_probe_enabled must be a boolean")
         cfg.generation_probe_interval = non_negative_number(

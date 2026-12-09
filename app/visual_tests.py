@@ -827,7 +827,7 @@ class VisualTestRunner:
             try:
                 if self.registry.get(name) is not st or st.cfg is not cfg:
                     raise HTTPException(409, "提交后站点配置已变更，请确认后重新测试")
-                result = await self.run(st, settings, client_ip, _reserved=True)
+                result = await self.run(st, settings, client_ip, _reserved=True, _recovery=recovery)
                 outcome, error = ("success" if result["ok"] else "failed"), result["error"]
                 job.update(state="completed" if result["ok"] else "failed", result_id=result["id"], error=result["error"])
                 on_complete(name)
@@ -938,8 +938,11 @@ class VisualTestRunner:
 
     def next_allowed_at(self, st, *, quota_retry=False):
         last_retry = max(st.quota_at, st.quota_probe_at) + 60 if quota_retry or st.native_usage_limited else 0
+        trial_after = st.recovery_attempt_at + max(1.0, self.gateway.cool_down) if st.status == "down" else 0
+        origin = self.registry.ensure_origin_limiter(st)
         return max(st.rate_limit_until, st.quota_resume_at if st.native_usage_limited else 0,
-                   self.next_allowed.get(st.cfg.name, 0), last_retry)
+                   st.breaker_until(self.gateway), origin.cooldown_until if origin.covers(st) else 0,
+                   self.next_allowed.get(st.cfg.name, 0), last_retry, trial_after)
 
     def _reserve(self, st, *, quota_retry=False):
         now, name = time.time(), st.cfg.name
@@ -951,25 +954,35 @@ class VisualTestRunner:
             raise HTTPException(409, "站点已停用，未发送请求")
         if st.quota_exhausted and not (quota_retry and st.cfg.provider == "chatgpt"):
             raise HTTPException(409, "站点额度不可用，请先确认额度恢复")
+        origin = self.registry.ensure_origin_limiter(st)
+        if origin.recovery_required and origin.covers(st):
+            wait = math.ceil(origin.cooldown_until - now)
+            raise HTTPException(409, "共享上游处于保护中，等待业务请求验证恢复",
+                                headers={"Retry-After": str(wait)} if wait > 0 else None)
+        if now < st.breaker_until(self.gateway):
+            delay = math.ceil(st.breaker_until(self.gateway) - now)
+            raise HTTPException(409, f"站点仍在熔断冷却中，{delay} 秒后可测试",
+                                headers={"Retry-After": str(delay)})
         wait = self.next_allowed_at(st, quota_retry=quota_retry) - now
         if wait > 0:
             raise HTTPException(429, f"请等待 {math.ceil(wait)} 秒再测试", headers={"Retry-After": str(math.ceil(wait))})
-        if st.status == "down" and now - st.down_since < self.gateway.cool_down:
-            raise HTTPException(409, "站点仍在熔断冷却中，请稍后测试")
         sem = self.registry.ensure_semaphore(st)
-        if (name in self.busy or len(self.busy) >= 2 or sem.locked() or st.recovery_inflight
-                or st.generation_probe_lock.locked()
-                or st.cfg.provider == "chatgpt" and self.registry.subscription_recovery_busy(st)):
+        if (name in self.busy or len(self.busy) >= 2 or sem.locked() or origin.semaphore.locked()
+                or st.generation_probe_lock.locked() or self.registry.credential_recovery_busy(st)):
             raise HTTPException(409, "测试正在进行或站点并发已满，请稍后重试")
         self.busy.add(name)
         self.next_allowed[name] = now + 15
-        if st.cfg.provider == "chatgpt" and (quota_retry or st.status == "down"):
+        if st.status == "down" or st.cfg.provider == "chatgpt" and quota_retry:
             st.recovery_inflight = True
-            st.recovery_attempt_at = st.quota_probe_at = now
+            st.recovery_attempt_at = now
+            if st.cfg.provider == "chatgpt":
+                st.quota_probe_at = now
             recovery = dict(revision=st.quota_revision, signature=st.connection_signature(),
                             attempt_at=now, native_quota=st.native_usage_limited)
             if recovery["native_quota"]:
                 st.begin_quota_recovery(now)
+            else:
+                st._persist_state()
             return recovery
         return None
 
@@ -995,7 +1008,7 @@ class VisualTestRunner:
         outcome, error = "failed", "request_aborted"
         st._persist_state()
         try:
-            result = await self.run(st, settings, client_ip, _reserved=True, _subscription_check=True)
+            result = await self.run(st, settings, client_ip, _reserved=True, _subscription_check=True, _recovery=recovery)
             outcome, error = ("success" if result["ok"] else "failed"), result.get("error", "")
             if st.quota_exhausted:
                 st.quota_probe_at = time.time()
@@ -1201,7 +1214,7 @@ class VisualTestRunner:
             result.update(failure_kind="upstream", error="上游返回格式无法解析")
         return usage, retry
 
-    async def run(self, st, body, client_ip, *, source="manual", _reserved=False, _subscription_check=False):
+    async def run(self, st, body, client_ip, *, source="manual", _reserved=False, _subscription_check=False, _recovery=None):
         if st.cfg.provider == "chatgpt" and source != "manual":
             raise HTTPException(400, "ChatGPT 订阅仅支持手动智商测试，不发送后台定时生成请求")
         settings = self.validate(st, body)
@@ -1210,7 +1223,7 @@ class VisualTestRunner:
             outcome, error = "failed", "request_aborted"
             try:
                 result = await self.run(st, settings, client_ip, source=source,
-                                        _reserved=True, _subscription_check=_subscription_check)
+                                        _reserved=True, _subscription_check=_subscription_check, _recovery=recovery)
                 outcome, error = ("success" if result["ok"] else "failed"), result["error"]
                 return result
             except asyncio.CancelledError:
@@ -1223,6 +1236,7 @@ class VisualTestRunner:
             settings[k] for k in ("model", "template_name", "max_output_tokens", "protocol", "reasoning_effort"))
         now, name = time.time(), st.cfg.name
         sem = self.registry.ensure_semaphore(st)
+        origin = self.registry.ensure_origin_limiter(st)
         quota_revision = st.quota_revision
         health_revision = (st.consecutive_failures, st.down_since, st.last_error_at, st.rate_limit_until)
         cfg = st.cfg
@@ -1245,7 +1259,7 @@ class VisualTestRunner:
         composed_prompt = compose_prompt(settings["instruction"], settings["subject"],
             expected_format="auto" if _subscription_check or settings["template_id"] in BUILTINS else settings["expected_format"])
         started = time.perf_counter()
-        transient_enabled = (source == "manual" and cfg.provider != "chatgpt"
+        transient_enabled = (source == "manual" and _recovery is None and cfg.provider != "chatgpt"
                              and settings["retry_on_transient_error"])
         deadline = asyncio.get_running_loop().time() + VISUAL_TEST_TIMEOUT_SECONDS
         pending_reason, pending_delay = "", 0.0
@@ -1255,7 +1269,18 @@ class VisualTestRunner:
                     request_prompt = composed_prompt + (FORMAT_RETRY_CORRECTION if pending_reason == "format" else "")
                     path, payload, effective_effort = self._build_payload(st, settings, protocol, request_prompt)
                     result["effective_reasoning_effort"] = effective_effort
-                    async with sem:
+                    async with sem, origin.semaphore:
+                        # A queued test or a retry can outlive its admission decision.
+                        owns_trial = (_recovery is not None and st.recovery_inflight
+                                      and _recovery["attempt_at"] == st.recovery_attempt_at)
+                        if (self.registry.get(name) is not st or st.cfg is not cfg or not st.enabled
+                                or origin.recovery_required and origin.covers(st) or time.time() < st.rate_limit_until
+                                or not owns_trial and (st.status == "down" or st.quota_exhausted
+                                                       or self.registry.credential_recovery_busy(st))):
+                            if attempt > 1:
+                                result["retryable"] = False
+                                break
+                            raise HTTPException(409, "站点配置或保护状态已变化，请刷新后重试")
                         if attempt == 2:
                             result["retry_used"] = True
                             result["retry_reason"] = pending_reason
@@ -1265,7 +1290,7 @@ class VisualTestRunner:
                     result["transient_retryable"] = transient["retryable"]
                     can_retry_transient = attempt == 1 and transient_enabled and transient["retryable"]
                     result["retryable"] = can_retry_transient
-                    can_retry_format = (attempt == 1 and settings["retry_on_format_error"] and cfg.provider != "chatgpt"
+                    can_retry_format = (attempt == 1 and _recovery is None and settings["retry_on_format_error"] and cfg.provider != "chatgpt"
                                         and result["failure_kind"] == "format" and result["upstream_ok"] and not result["truncated"])
                     if can_retry_transient:
                         pending_reason = transient["reason"]
@@ -1276,12 +1301,10 @@ class VisualTestRunner:
                         break
                     if pending_delay > 0:
                         remaining = deadline - asyncio.get_running_loop().time()
-                        if remaining <= 0:
+                        if pending_delay >= remaining:
                             result["retryable"] = False
-                            break
-                        # If Retry-After cannot fit, leave at least half of the
-                        # remaining total budget for the second upstream attempt.
-                        pending_delay = min(pending_delay, remaining if pending_delay < remaining else remaining / 2)
+                            result["retry_after_seconds"] = pending_delay
+                            break  # A short local deadline cannot shorten an upstream Retry-After.
                         await asyncio.sleep(pending_delay)
         finally:
             self.busy.discard(name)
@@ -1295,8 +1318,8 @@ class VisualTestRunner:
         if (cfg.provider == "chatgpt" and result["ok"] and st.quota_revision == quota_revision
                 and health_revision == (st.consecutive_failures, st.down_since, st.last_error_at, st.rate_limit_until)):
             if st.quota_exhausted:
-                st.reset_quota()
-            elif st.status == "down":
+                st.restore_funds()
+            if st.status == "down":
                 st.record_probe(result["latency_ms"] / 1000)
         if not _subscription_check:
             self.store.save_result(st, result)
@@ -1394,13 +1417,14 @@ class VisualTestScheduler:
                 plan["paused_reason"] = "站点连接或协议配置已变更，请确认参数并重新保存自动测试计划"
                 self.store.save_schedule(name, plan)
                 continue
-            if not st.enabled or st.quota_exhausted or name in self.runner.busy:
+            if not st.enabled or st.quota_exhausted or st.status == "down" or name in self.runner.busy:
                 plan["next_run_at"] = self.clock() + plan["interval_seconds"]
                 self.store.save_schedule(name, plan)
                 continue
             # Persist the reservation before I/O; no immediate catch-up after a crash.
             plan["next_run_at"] = self.clock() + plan["interval_seconds"]
             self.store.save_schedule(name, plan)
+            result = {}
             try:
                 result = await self.runner.run(st, plan["settings"], None, source="automatic")
                 plan["last_run_at"] = result["created_at"]

@@ -150,6 +150,78 @@ class ForwardCleanupTests(unittest.IsolatedAsyncioTestCase):
         await self.registry.close_clients()
         self.directory.cleanup()
 
+    async def test_body_read_pool_timeout_is_local_before_and_after_commit(self):
+        for streaming, after_content in ((False, False), (False, True), (True, False), (True, True)):
+            with self.subTest(streaming=streaming, after_content=after_content):
+                class PoolFailure(httpx.AsyncByteStream):
+                    async def __aiter__(self):
+                        if after_content:
+                            yield b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n' if streaming else b'{'
+                        raise httpx.PoolTimeout("local pool")
+                self.st.client = httpx.AsyncClient(transport=httpx.MockTransport(
+                    lambda req: httpx.Response(200, stream=PoolFailure())))
+                method = self.proxy._forward_stream if streaming else self.proxy._forward_json
+                result, _ = await method('/chat/completions', {'model': 'm', 'stream': streaming}, 'm')
+                if streaming and after_content:
+                    self.assertIn(b'"error"', b''.join([chunk async for chunk in result.body_iterator]))
+                else:
+                    self.assertEqual(result.status_code, 502)
+                self.assertEqual((self.st.consecutive_failures, self.st.failures), (0, 0))
+                self.assertFalse(self.st.semaphore.locked())
+                self.assertIsNone(self.st.client)
+
+    async def test_heartbeats_do_not_extend_first_content_deadline(self):
+        class Pings(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                while True:
+                    await asyncio.sleep(.005)
+                    yield b': heartbeat\n\n'
+        self.st.client = httpx.AsyncClient(transport=httpx.MockTransport(
+            lambda req: httpx.Response(200, stream=Pings())))
+        self.gateway.first_token_timeout = .05
+        response, _ = await asyncio.wait_for(self.proxy._forward_stream(
+            '/chat/completions', {'model': 'm', 'stream': True}, 'm'), 1)
+        self.assertEqual(response.status_code, 502)
+        self.assertEqual(self.st.consecutive_failures, 1)
+        self.assertFalse(self.st.semaphore.locked())
+
+    async def test_reasoning_and_legacy_text_are_stream_progress(self):
+        for path, frame, end in (
+                ("/chat/completions", b'{"choices":[{"delta":{"reasoning_content":"progress"}}]}', b'[DONE]'),
+                ("/completions", b'{"choices":[{"text":"one"}]}', b'[DONE]'),
+                ("/responses", b'{"type":"response.reasoning_summary_text.delta","delta":"progress"}',
+                 b'{"type":"response.completed","response":{"output":[]}}')):
+            with self.subTest(path=path):
+                release = asyncio.Event()
+                class Progress(httpx.AsyncByteStream):
+                    async def __aiter__(self):
+                        yield b"data: " + frame + b"\n\n"
+                        await release.wait()
+                        yield b"data: " + end + b"\n\n"
+                self.st.client = httpx.AsyncClient(transport=httpx.MockTransport(
+                    lambda req: httpx.Response(200, stream=Progress())))
+                self.gateway.first_token_timeout = .1
+                response, _ = await self.proxy._forward_stream(path, {"model": "m", "stream": True}, "m")
+                release.set()
+                self.assertEqual(response.status_code, 200)
+                self.assertIn(frame, b''.join([part async for part in response.body_iterator]))
+                self.assertEqual(self.st.consecutive_failures, 0)
+                await self.st.client.aclose()
+
+    async def test_committed_read_timeout_ends_stream_and_releases_slot(self):
+        class TimedOut(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'
+                raise TimeoutError("read")
+        self.st.client = httpx.AsyncClient(transport=httpx.MockTransport(
+            lambda req: httpx.Response(200, stream=TimedOut())))
+        response, _ = await self.proxy._forward_stream("/chat/completions", {"model": "m", "stream": True}, "m")
+        async def collect():
+            return b''.join([part async for part in response.body_iterator])
+        self.assertIn(b'"error"', await asyncio.wait_for(collect(), 1))
+        self.assertEqual(self.st.consecutive_failures, 1)
+        self.assertFalse(self.st.semaphore.locked())
+
     async def test_cancel_buffer_and_error_body_releases_response(self):
         for status in (200, 503):
             with self.subTest(status=status):

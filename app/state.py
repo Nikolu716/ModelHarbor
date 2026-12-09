@@ -49,6 +49,8 @@ class StationState:
     consecutive_failures: int = 0
     breaker_revision: int = 0
     down_since: float = 0.0
+    breaker_backoff_step: int = 0
+    breaker_last_failure_at: float = 0.0
     breaker_reason: str = ""
     breaker_source: str = ""
     breaker_status_code: int = 0
@@ -167,7 +169,8 @@ class StationState:
     def durable_view(self):
         names = ('calls', 'failures', 'switch_in', 'switch_out', 'last_error', 'last_error_at',
                  'status', 'consecutive_failures', 'down_since', 'breaker_reason', 'breaker_source',
-                 'breaker_status_code', 'ema_latency', 'ttft_ema', 'last_used_at',
+                 'breaker_status_code', 'breaker_last_failure_at', 'breaker_backoff_step', 'recovery_attempt_at',
+                 'ema_latency', 'ttft_ema', 'last_used_at',
                  'quota_exhausted', 'quota_error', 'quota_at', 'quota_source', 'quota_probe_at',
                  'quota_probe_error', 'quota_probe_backoff', 'quota_code', 'quota_limit_id',
                  'quota_resume_at', 'quota_wait_source', 'quota_recovery_attempts', 'quota_revision',
@@ -209,6 +212,9 @@ class StationState:
                 setattr(self, name, value)
         if self.status not in (STATUS_UP, STATUS_DOWN, STATUS_COOLING):
             self.status = STATUS_UP
+        self.breaker_backoff_step = min(2, int(self.breaker_backoff_step))
+        if self.status == STATUS_COOLING:
+            self.status = STATUS_DOWN  # Old snapshots used the display state for a half-open breaker.
         migrated_quota = False
         if self.quota_exhausted and not self.quota_code:
             # Correct only identifiable legacy false positives. Preserve Retry-After.
@@ -351,6 +357,11 @@ class StationState:
             "error": self.generation_probe_error,
         }
 
+    def breaker_until(self, gateway: GatewayConfig) -> float:
+        if self.status != STATUS_DOWN:
+            return 0.0
+        return self.down_since + gateway.cool_down * (2 ** self.breaker_backoff_step)
+
     def protection_view(self, gateway: GatewayConfig, now: float) -> dict:
         until = 0.0
         source = "gateway"
@@ -365,8 +376,8 @@ class StationState:
             kind, reason = "rate_limited", self.rate_limit_reason or "上游返回 HTTP 429"
             source, until = self.rate_limit_source, self.rate_limit_until
         elif self.status == STATUS_DOWN:
-            until = self.down_since + gateway.cool_down
-            kind = "breaker" if now < until else "recovering"
+            until = max(self.breaker_until(gateway), self.recovery_attempt_at + max(1.0, gateway.cool_down))
+            kind = "breaker" if now < until and not self.recovery_inflight else "recovering"
             reason = self.breaker_reason or self.last_error or "连续请求失败"
             source = self.breaker_source
         else:
@@ -376,6 +387,7 @@ class StationState:
             "until": until, "remaining_seconds": max(0, int(until - now + 0.999)),
             "failure_count": self.consecutive_failures,
             "threshold": gateway.fail_threshold,
+            "cooldown_seconds": self.breaker_until(gateway) - self.down_since if self.status == STATUS_DOWN else 0,
             "status_code": self.breaker_status_code if kind in {"breaker", "recovering"} else (429 if kind == "rate_limited" or self.native_usage_limited else None),
             "wait_source": self.quota_wait_source if self.native_usage_limited else self.rate_limit_wait_source if kind == "rate_limited" else "",
             "recovery_mode": "passive" if self.native_usage_limited else "",
@@ -392,6 +404,8 @@ class StationState:
         self.consecutive_failures = 0
         self.status = STATUS_UP
         self.down_since = 0.0
+        self.breaker_backoff_step = 0
+        self.breaker_last_failure_at = 0.0
         self.breaker_reason = self.breaker_source = ""
         self.breaker_status_code = 0
 
@@ -399,16 +413,22 @@ class StationState:
                                *, source: str = "request", revision: int | None = None) -> bool:
         # All requests admitted before the first failure are one observation
         # for the circuit. Each request still has its own log and statistics.
-        if revision is not None and revision != self.breaker_revision:
+        if not self.enabled or not err.trips_breaker or (revision is not None and revision != self.breaker_revision):
             return False
+        now = time.time()
+        if self.status == STATUS_DOWN:
+            if now < self.breaker_until(gateway):
+                return False
+            self.breaker_backoff_step = min(2, self.breaker_backoff_step + 1)
+        elif now - self.breaker_last_failure_at > max(300.0, gateway.cool_down):
+            self.consecutive_failures = 0
         self.breaker_revision += 1
         self.consecutive_failures += 1
+        self.breaker_last_failure_at = now
         self.breaker_reason = str(err)
         self.breaker_source = source
         self.breaker_status_code = err.status_code
-        now = time.time()
-        if (self.consecutive_failures >= gateway.fail_threshold
-                and (self.status != STATUS_DOWN or now - self.down_since >= gateway.cool_down)):
+        if self.status == STATUS_DOWN or self.consecutive_failures >= gateway.fail_threshold:
             self.status = STATUS_DOWN
             self.down_since = now
         self._update_score()
@@ -459,7 +479,8 @@ class StationState:
 
     def record_success(self, latency_s: float, switched: bool = False, *, model: str = '',
                        path: str = '', stream: bool = False, counted: bool = False,
-                       signature: str | None = None, quota_revision: int | None = None) -> None:
+                       signature: str | None = None, quota_revision: int | None = None,
+                       breaker_revision: int | None = None) -> None:
         if not counted:
             self.calls += 1
         if switched:
@@ -468,9 +489,10 @@ class StationState:
             self._persist_state()
             return
         if self.native_usage_limited and quota_revision is not None and quota_revision == self.quota_revision:
-            self.reset_quota()
-        # 成功即恢复健康
-        self.recover_health()
+            self._clear_quota()
+        # A response started before the breaker opened still counts as a successful call.
+        if self.status != STATUS_DOWN or breaker_revision is None or breaker_revision == self.breaker_revision:
+            self.recover_health()
         # EMA 平滑延迟
         if latency_s is not None:
             self.ema_latency = (
@@ -499,9 +521,10 @@ class StationState:
         if response_model and response_model != requested_model:
             self.model_mismatch += 1
 
-    def record_probe(self, latency_s: float) -> None:
+    def record_probe(self, latency_s: float, *, revision: int | None = None) -> None:
         """Generation success restores availability, without fabricating business samples."""
-        self.recover_health()
+        if revision is None or revision == self.breaker_revision:
+            self.recover_health()
         self._record_history(True)
         self._update_score()
         self._persist_state()
@@ -662,6 +685,12 @@ class StationState:
         self._update_score()
         self._persist_state()
 
+    def restore_funds(self) -> None:
+        """A positive balance only restores funding, independent of generation and rate limits."""
+        self._clear_quota()
+        self._update_score()
+        self._persist_state()
+
 
 @dataclass
 class OriginLimiter:
@@ -675,6 +704,8 @@ class OriginLimiter:
     failures: dict[str, list[float]] = field(default_factory=dict, repr=False)
     cooldown_until: float = 0.0
     recovery_required: bool = False
+    breaker_epoch: int = 0
+    backoff_step: int = 0
 
     def __post_init__(self) -> None:
         self.semaphore = asyncio.Semaphore(self.limit)
@@ -1101,21 +1132,26 @@ class Registry:
                   for st in self.states.values() if st.enabled and st.cfg.origin_key == limiter.key}
         limiter.failures = {signature: times for signature, times in limiter.failures.items() if signature in active}
         if len({active[signature] for signature in limiter.failures}) < 2:
+            if limiter.recovery_required:
+                limiter.breaker_epoch += 1
             limiter.cooldown_until = 0.0
             limiter.recovery_required = False
+            limiter.backoff_step = 0
 
-    def note_origin_failure(self, state: StationState, err: UpstreamError, *, recovery_trial=False) -> None:
+    def note_origin_failure(self, state: StationState, err: UpstreamError, *, recovery_trial=False,
+                            epoch: int | None = None) -> None:
         """Require corroboration from every enabled connection at this origin."""
-        if (not err.retryable or err.deterministic or err.quota
-                or not (err.status_code in (0, 408) or 500 <= err.status_code < 600)
-                or not state.enabled or self.get(state.cfg.name) is not state):
+        if not err.trips_breaker or not state.enabled or self.get(state.cfg.name) is not state:
             return
         limiter = self.ensure_origin_limiter(state)
+        if epoch is not None and epoch != limiter.breaker_epoch:
+            return
         now = time.time()
         window = max(1.0, self.gateway.cool_down)
         if limiter.recovery_required:
             if recovery_trial and limiter.covers(state):
-                limiter.cooldown_until = now + window
+                limiter.backoff_step = min(2, limiter.backoff_step + 1)
+                limiter.cooldown_until = now + window * (2 ** limiter.backoff_step)
             return
         peers = [st for st in self.states.values() if st.enabled and st.cfg.origin_key == limiter.key]
         connections = {st.connection_signature() for st in peers}
@@ -1132,13 +1168,17 @@ class Registry:
                 and all(len(times) >= self.gateway.fail_threshold
                         for times in limiter.failures.values())):
             limiter.recovery_required = True
+            limiter.breaker_epoch += 1
             limiter.cooldown_until = now + window
 
     def note_origin_success(self, state: StationState, *, limiter: OriginLimiter | None = None) -> None:
         limiter = limiter or self.ensure_origin_limiter(state)
+        if limiter.recovery_required:
+            limiter.breaker_epoch += 1
         limiter.failures.clear()
         limiter.cooldown_until = 0.0
         limiter.recovery_required = False
+        limiter.backoff_step = 0
 
     async def close_clients(self) -> None:
         retired = list(self._retired_clients.items())
@@ -1160,10 +1200,16 @@ class Registry:
         self._retired_clients.clear()
 
     # ---------- 健康/路由 ----------
-    def subscription_recovery_busy(self, state: StationState) -> bool:
-        return any(st.recovery_inflight and st.cfg.provider == "chatgpt"
-                   and st.cfg.chatgpt_account == state.cfg.chatgpt_account
-                   for st in self.states.values())
+    def credential_recovery_busy(self, state: StationState) -> bool:
+        for peer in self.states.values():
+            if not peer.recovery_inflight:
+                continue
+            if peer is state or (state.cfg.provider == peer.cfg.provider == "chatgpt"
+                                 and state.cfg.chatgpt_account == peer.cfg.chatgpt_account):
+                return True
+            if peer.connection_signature() == state.connection_signature():
+                return True
+        return False
 
     def is_routeable(self, state: StationState, now: float | None = None) -> bool:
         """是否可作为路由候选：启用 + 无资金问题 + 未熔断（冷却中除外）。"""
@@ -1172,7 +1218,11 @@ class Registry:
             state._update_score()
         if not state.enabled:
             return False
-        if state.cfg.provider == "chatgpt" and self.subscription_recovery_busy(state):
+        if self.credential_recovery_busy(state):
+            return False
+        origin = self._origin_limiters.get(state.cfg.origin_key)
+        if origin and origin.covers(state) and (now < origin.cooldown_until or
+                                                origin.recovery_required and origin.recovery_lock.locked()):
             return False
         if state.native_usage_limited:
             state.reconcile_usage_wait(self.chatgpt.usage_view(state.cfg.chatgpt_account), now)
@@ -1185,7 +1235,7 @@ class Registry:
             return False  # 429 短冷却中
         if state.status == STATUS_DOWN:
             # 已过冷却期 → 值得再试（被动探测，成功即恢复）
-            if now - state.down_since < self.gateway.cool_down:
+            if now < state.breaker_until(self.gateway):
                 return False
         return True
 
@@ -1215,15 +1265,19 @@ class Registry:
             if st.score_refreshed_at and now - st.score_refreshed_at >= 1.0:
                 st._update_score()
             status = st.status
-            if status == STATUS_DOWN and now - st.down_since >= self.gateway.cool_down:
+            if status == STATUS_DOWN and now >= st.breaker_until(self.gateway):
                 status = STATUS_COOLING
+            protection = st.protection_view(self.gateway, now)
+            origin = self._origin_limiters.get(st.cfg.origin_key)
+            if st.enabled and origin and origin.recovery_required and origin.covers(st):
+                protection["shared"] = {"until": origin.cooldown_until, "inflight": origin.recovery_lock.locked()}
             stations.append(
                 {
                     "name": st.cfg.name,
                     "base_url": st.cfg.base_url,
                     "enabled": st.enabled,
                     "status": status,
-                    "protection": st.protection_view(self.gateway, now),
+                    "protection": protection,
                     "billing": st.cfg.billing,
                     "quota_exhausted": st.quota_exhausted,
                     "quota_error": st.quota_error,

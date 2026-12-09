@@ -104,6 +104,8 @@ def summarize(samples, now, *, model=None, path=None, stream=None, speed_weight=
 
 def affects_health(error):
     """Client input, quota and throttling are not reliability failures."""
+    if getattr(error, "code", "") in ("local_pool_timeout", "local_protocol_error", "unsupported_tool_type"):
+        return False
     if getattr(error, 'quota', False) or getattr(error, 'status_code', 0) == 429:
         return False
     code = getattr(error, 'status_code', 0)

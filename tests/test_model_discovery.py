@@ -253,7 +253,9 @@ class ModelDiscoveryTests(unittest.IsolatedAsyncioTestCase):
                 self.st.cfg = dataclasses.replace(self.st.cfg, models=['model-a'],
                     wire_api=wire, probe_chat_path=old_path)
                 self.st.probe_chat_at = 0
-                self.response = httpx.Response(200, json={'output': []})
+                self.response = httpx.Response(200, json=(
+                    {'status': 'completed', 'output': []} if wire == 'responses' else
+                    {'choices': [{'message': {'content': 'ok'}}]}))
                 before = len(self.requests)
                 result = await self.monitor.test_generation(self.st)
                 self.assertTrue(result['ok'])
@@ -280,6 +282,7 @@ class ModelDiscoveryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_manual_generation_recovers_breaker_without_business_samples(self):
         self.st.cfg = dataclasses.replace(self.st.cfg, models=['fallback-model'])
+        self.response = httpx.Response(200, json={'choices': [{'message': {'content': 'ok'}}]})
         self.st.status = STATUS_DOWN
         self.st.down_since = time.time() - self.gateway.cool_down - 1
         self.st.consecutive_failures = 3
@@ -320,6 +323,57 @@ class ModelDiscoveryTests(unittest.IsolatedAsyncioTestCase):
         await self.monitor._probe_all()
         self.assertEqual(self.requests, [])
 
+    async def test_metadata_faults_and_invalid_generation_do_not_change_breaker(self):
+        self.gateway.fail_threshold = 1
+        self.st.cfg = dataclasses.replace(self.st.cfg, probe_path="/health", models=["model-a"])
+        self.response = httpx.Response(503, text="temporarily unavailable")
+        await self.monitor.probe(self.st)
+        self.assertFalse(self.st.last_probe_ok)
+        self.assertEqual((self.st.status, self.st.consecutive_failures), ("up", 0))
+        self.st.status = STATUS_DOWN
+        for response in (httpx.Response(200, text="<html>login</html>"),
+                         httpx.Response(200, json={"data": ["model-a"]}),
+                         httpx.Response(302, headers={"Location": "https://other.invalid"}),
+                         httpx.Response(200, json={"error": {"type": "invalid_request_error", "message": "bad parameter"}})):
+            with self.subTest(response=response):
+                self.st.probe_chat_at = self.st.recovery_attempt_at = 0
+                self.response = response
+                self.assertFalse((await self.monitor.test_generation(self.st))["ok"])
+                self.assertEqual(self.st.status, STATUS_DOWN)
+                self.assertEqual(self.st.breaker_backoff_step, 0)
+        self.assertEqual(len(self.requests), 5)
+
+    async def test_stale_positive_balance_or_metadata_cannot_clear_health_or_rate_limit(self):
+        self.st.cfg = dataclasses.replace(self.st.cfg, billing="balance", probe_balance=True)
+        self.st.mark_quota_exhausted(UpstreamError("alpha", 402, "quota", quota=True), source="models")
+        self.st.balance = 5
+        self.st.status = STATUS_DOWN
+        self.st.down_since = time.time()
+        self.st.mark_rate_limited(120)
+        self.st.models_next_refresh_at = time.time() + 900
+        self.response = httpx.Response(503, text="billing service unavailable")
+        self.assertFalse(await self.monitor.probe_quota_recovery(self.st))
+        self.assertTrue(self.st.quota_exhausted)
+        self.response = httpx.Response(200, json={"total_available": 4})
+        self.assertTrue(await self.monitor.probe_quota_recovery(self.st))
+        self.assertFalse(self.st.quota_exhausted)
+        self.assertGreater(self.st.rate_limit_until, time.time())
+        self.assertEqual(self.st.status, STATUS_DOWN)
+
+    async def test_generation_success_does_not_clear_newer_quota_breaker_or_throttle(self):
+        self.gateway.fail_threshold = 1
+        self.st.cfg = dataclasses.replace(self.st.cfg, models=["model-a"])
+        async def delayed_result(_st):
+            self.st.mark_transient_failure(UpstreamError("alpha", 503, "outage"), self.gateway)
+            self.st.mark_quota_exhausted(UpstreamError("alpha", 402, "no funds", quota=True))
+            self.st.mark_rate_limited(120)
+            return "ok", .1, None
+        self.monitor._generation_probe = delayed_result
+        self.assertTrue((await self.monitor.test_generation(self.st))["ok"])
+        self.assertTrue(self.st.quota_exhausted)
+        self.assertGreater(self.st.rate_limit_until, time.time())
+        self.assertEqual(self.st.status, STATUS_DOWN)
+
     async def test_cached_success_cannot_recover_quota(self):
         await self.monitor.discover_models(self.st)
         self.st.mark_quota_exhausted(UpstreamError('alpha', 402, 'quota', quota=True), source='models')
@@ -331,7 +385,7 @@ class ModelDiscoveryTests(unittest.IsolatedAsyncioTestCase):
         await self.monitor.discover_models(self.st)
         self.st.cfg = dataclasses.replace(self.st.cfg, billing='balance', probe_balance=True)
         self.st.mark_quota_exhausted(UpstreamError('alpha', 402, 'quota', quota=True), source='models')
-        self.monitor._probe_balance = AsyncMock(side_effect=lambda st: setattr(st, 'balance', 4.0))
+        self.monitor._probe_balance = AsyncMock(return_value=4.0)
         recovered = await self.monitor.probe_quota_recovery(self.st)
         self.assertTrue(recovered)
         self.assertFalse(self.st.quota_exhausted)

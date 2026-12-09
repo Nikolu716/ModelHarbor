@@ -30,6 +30,7 @@ class RoutePermit:
     origin_recovery_lock: asyncio.Lock | None = None
     origin_recovery: bool = False
     breaker_revision: int = 0
+    origin_epoch: int = 0
 
 
 class Router:
@@ -95,8 +96,10 @@ class Router:
         now = time.time()
         if not st.enabled:
             return "站点已停用"
-        if st.cfg.provider == "chatgpt" and self.registry.subscription_recovery_busy(st):
-            return "账号正在恢复验证"
+        if self.registry.credential_recovery_busy(st):
+            if st.cfg.provider == "chatgpt":
+                return "账号正在恢复验证"
+            return "站点正在恢复验证" if st.recovery_inflight else "此凭据正在恢复验证"
         recovery = st.status == STATUS_DOWN or st.native_usage_limited
         origin = self.registry.ensure_origin_limiter(st)
         if (now < origin.cooldown_until or origin.recovery_required) and origin.covers(st):
@@ -104,7 +107,7 @@ class Router:
                 return "共享上游正在冷却"
             if origin.recovery_lock.locked():
                 return "共享上游正在恢复验证"
-        if recovery and (st.recovery_inflight or st.generation_probe_lock.locked()):
+        if recovery and st.generation_probe_lock.locked():
             return "站点正在恢复验证"
         if not self.registry.is_routeable(st, now):
             if st.quota_exhausted:
@@ -114,10 +117,6 @@ class Router:
             if st.status == STATUS_DOWN:
                 return "站点正在熔断冷却"
             return "站点暂不可路由"
-        if recovery and any(
-                peer.recovery_inflight and peer.connection_signature() == st.connection_signature()
-                for peer in self.registry.states.values() if peer is not st):
-            return "此凭据正在恢复验证"
         if recovery and now < st.recovery_attempt_at + max(1.0, self.gateway.cool_down):
             return "站点正在等待下一次恢复验证"
         if check_concurrency and origin.semaphore.locked():
@@ -171,11 +170,14 @@ class Router:
             st.recovery_attempt_at = now
             if native_recovery:
                 st.begin_quota_recovery(now)
+            else:
+                st._persist_state()
         origin.active += 1
         return RoutePermit(sem, recovery, quota_revision=st.quota_revision,
                            native_recovery=native_recovery, signature=st.connection_signature(), recovery_at=now,
                            origin_limiter=origin, origin_recovery_lock=recovery_lock,
-                           origin_recovery=origin_recovery, breaker_revision=st.breaker_revision)
+                           origin_recovery=origin_recovery, breaker_revision=st.breaker_revision,
+                           origin_epoch=origin.breaker_epoch)
 
     def release(self, st: StationState, permit: RoutePermit, outcome: str = "cancelled",
                 error: str = "request_aborted") -> None:
@@ -185,8 +187,14 @@ class Router:
             origin = permit.origin_limiter
             if origin is not None:
                 origin.active = max(0, origin.active - 1)
-                if outcome == "success" and permit.signature == st.connection_signature():
+                if (outcome == "success" and permit.signature == st.connection_signature()
+                        and permit.origin_epoch == origin.breaker_epoch):
                     self.registry.note_origin_success(st, limiter=origin)
+                elif (permit.origin_recovery and origin.recovery_required
+                      and permit.origin_epoch == origin.breaker_epoch):
+                    # A cancelled or inconclusive shared trial also needs a quiet interval.
+                    origin.cooldown_until = max(origin.cooldown_until,
+                                                permit.recovery_at + max(1.0, self.gateway.cool_down))
                 if permit.origin_recovery_lock is not None:
                     permit.origin_recovery_lock.release()
                 origin.semaphore.release()

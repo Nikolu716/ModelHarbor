@@ -103,6 +103,90 @@ class RetrySchedulingTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(st.recovery_inflight)
         self.assertTrue(all(stream.closed for stream in self.streams))
 
+    async def test_three_retry_rounds_are_one_breaker_observation_per_request(self):
+        self.gateway.max_attempts = 1
+        self.gateway.max_rounds = 3
+        self.gateway.round_backoff = 0
+        self.gateway.cool_down = 60
+        self.gateway.max_retry_seconds = 0
+        for st in self.stations[1:]:
+            st.enabled = False
+        async def offline(req):
+            raise httpx.ConnectError("offline", request=req)
+        self.responses["a"] = offline
+        a = self.stations[0]
+        for index, stream in enumerate((False, True, False), start=1):
+            response = await self.proxy.responses(Request(stream))
+            self.assertEqual(response.status_code, 502)
+            self.assertEqual(a.consecutive_failures, index)
+            self.assertEqual(a.status, STATUS_DOWN if index == 3 else "up")
+            self.assertEqual(self.events.recent(1)[0]["attempts"], 3 if index < 3 else 1)
+        self.assertEqual(self.calls.count("a"), 7)
+        self.assert_released()
+
+    async def test_concurrent_requests_cannot_multiply_one_outage_via_their_retry_rounds(self):
+        self.gateway.max_attempts = 1
+        self.gateway.max_rounds = 3
+        self.gateway.max_retry_seconds = 0
+        self.gateway.round_backoff = 0
+        self.gateway.fail_threshold = 2
+        for st in self.stations[1:]:
+            st.enabled = False
+        first_wave = asyncio.Event()
+        async def offline(req):
+            if len(self.calls) >= 2:
+                first_wave.set()
+            await first_wave.wait()
+            return httpx.Response(502, text="Bad gateway")
+        self.responses["a"] = offline
+        results = await asyncio.gather(self.proxy.responses(Request()), self.proxy.responses(Request(True)))
+        self.assertEqual([r.status_code for r in results], [502, 502])
+        self.assertEqual((len(self.calls), self.stations[0].consecutive_failures), (6, 1))
+        self.assertEqual(self.stations[0].status, "up")
+        self.assert_released()
+
+    async def test_cooling_without_upstream_attempt_has_reason_wait_and_zero_in_log(self):
+        self.gateway.cool_down = 60
+        self.gateway.max_retry_seconds = .04
+        for st in self.stations:
+            st.status = STATUS_DOWN
+            st.down_since = time.time()
+            st.breaker_status_code = 503
+        response = await self.proxy.responses(Request())
+        self.assertEqual(response.status_code, 502)
+        self.assertGreater(int(response.headers["retry-after"]), 55)
+        event = self.events.recent(1)[0]
+        self.assertEqual(event["attempts"], 0)
+        self.assertIn("熔断冷却", event["detail"])
+        self.assertIn("HTTP 503", event["detail"])
+        self.assertEqual(self.calls, [])
+
+    async def test_half_open_fails_over_invalid_json_and_rejects_partial_committed_stream(self):
+        a, b, _ = self.stations
+        self.gateway.cool_down = 60
+        a.status = STATUS_DOWN
+        a.down_since = time.time() - 65
+        async def invalid(req):
+            return httpx.Response(200, text="<html>Sign in</html>")
+        self.responses["a"] = invalid
+        result, _ = await self.forward(False)
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(self.calls, ["a", "b"])
+        self.assertEqual(a.breaker_backoff_step, 1)
+        a.down_since -= 125
+        a.recovery_attempt_at -= 125
+        async def partial(req):
+            return httpx.Response(200, stream=BodyStream([CONTENT]))
+        self.responses["a"] = partial
+        result = await self.proxy.responses(Request(True))
+        data = b"".join([chunk async for chunk in result.body_iterator])
+        self.assertIn(b'hello', data)
+        self.assertIn(b'"error"', data)
+        self.assertEqual(self.calls, ["a", "b", "a"])
+        self.assertEqual(a.status, STATUS_DOWN)
+        self.assertEqual(a.breaker_backoff_step, 2)
+        self.assert_released()
+
     async def test_concurrency_skip_does_not_spend_one_attempt_or_count_as_switch(self):
         self.gateway.max_attempts = 1
         a = self.stations[0]

@@ -364,6 +364,19 @@ class StationManagementTests(unittest.TestCase):
         self.assertFalse(self.registry.get("alpha").cfg.enabled)
         self.assertFalse(self.store.load()[0].enabled)
 
+    def test_toggle_removes_disabled_key_from_shared_outage_evidence(self):
+        from app.errors import UpstreamError
+        body = self.station_body() | {"base_url": self.alpha.base_url}
+        self.assertEqual(self.client.post("/admin/stations", json=body).status_code, 201)
+        self.gateway.fail_threshold = 1
+        for st in self.registry.states.values():
+            self.registry.note_origin_failure(st, UpstreamError(st.cfg.name, 502, "Bad gateway"))
+        origin = self.registry.ensure_origin_limiter(self.registry.get("alpha"))
+        self.assertTrue(origin.recovery_required)
+        self.assertEqual(self.client.post("/admin/station/beta/toggle").status_code, 200)
+        self.assertFalse(origin.recovery_required)
+        self.assertEqual(origin.cooldown_until, 0)
+
     def test_delete_persists_but_rejects_active_or_last_station(self) -> None:
         self.client.post("/admin/stations", json=self.station_body())
         route_id = self.registry.begin_route("beta", "model-b")

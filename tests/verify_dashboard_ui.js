@@ -133,7 +133,7 @@ async function main() {
       ok: index % 3 !== 0,
       latency_ms: 1200 + index,
       detail: `event-${index}`,
-      attempts: 1,
+      attempts: index === 0 ? 0 : 1,
     })),
     total: 45,
     page: 1,
@@ -504,17 +504,23 @@ async function main() {
   assert.equal(scoringWeightFixture, .15);
   document.getElementById('tab-monitor').click();
   const protectionStation = { name: maliciousStation, enabled: true, status: "down", protection: {
-    kind: "breaker", until: Date.now() / 1000 + 60, failure_count: 3, status_code: 503,
+    kind: "breaker", until: Date.now() / 1000 + 60, failure_count: 3, threshold: 3, cooldown_seconds: 60, status_code: 503,
     source: "request", reason: maliciousModel,
   } };
   const protectionContainer = document.createElement("div");
   protectionContainer.innerHTML = window.__testProtectionMarkup(protectionStation);
   assert.match(protectionContainer.textContent, /熔断 · \d+ 秒/);
-  assert.match(protectionContainer.textContent, /连续 3 次故障 · 最近 HTTP 503/);
+  assert.match(protectionContainer.textContent, /业务请求 · HTTP 503 · 连续 3 次故障，阈值 3 次 · 本轮冷却 60 秒/);
   assert.equal(protectionContainer.querySelectorAll("script, img").length, 0);
   protectionStation.protection.until = Date.now() / 1000 - 1;
   protectionContainer.innerHTML = window.__testProtectionMarkup(protectionStation);
   assert.match(protectionContainer.textContent, /待恢复验证/);
+  protectionStation.protection.shared = {until: Date.now() / 1000 + 60, inflight: false};
+  protectionContainer.innerHTML = window.__testProtectionMarkup(protectionStation);
+  assert.match(protectionContainer.textContent, /共享上游冷却 · \d+ 秒/);
+  protectionStation.protection.shared = {until: 0, inflight: true};
+  protectionContainer.innerHTML = window.__testProtectionMarkup(protectionStation);
+  assert.match(protectionContainer.textContent, /共享上游验证中/);
   protectionStation.status = "up";
   protectionStation.protection = {kind: "rate_limited", until: Date.now() / 1000 + 120,
     source: "request", wait_source: "upstream"};
@@ -869,6 +875,7 @@ async function main() {
   assert.equal(document.getElementById("eventFilters").hidden, true);
   assert.equal(document.querySelectorAll("#log-body tr").length, 20);
   assert.equal(document.querySelector("#log-body .event-ip").textContent, "未记录 IP");
+  assert.match(document.querySelector("#log-body .event-detail").textContent, /未调用上游/);
   assert.equal(document.getElementById("eventBreakdownTitle").textContent, "IP 分布");
   assert.equal(document.getElementById("eventBreakdownTotal").textContent, "20");
   assert.equal(document.getElementById("eventDonutCenter").textContent, "20\n请求");

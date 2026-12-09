@@ -22,10 +22,10 @@ import httpx
 from . import __version__
 from .chatgpt import ChatGPTAuthError
 from .config import GatewayConfig
-from .errors import UpstreamError, classify_error
+from .errors import UpstreamError, classify_error, connect_error
 from .notifier import Notifier
 from .providers import opencode_capabilities, inference_headers
-from .protocols import inference_url
+from .protocols import completed_result, inference_url
 from .go_usage import URL as GO_USAGE_URL, AUTO_INTERVAL as GO_USAGE_INTERVAL, MANUAL_INTERVAL as GO_USAGE_MANUAL_INTERVAL, MAX_RESPONSE_BYTES as GO_USAGE_MAX_BYTES, normalize_usage
 from .state import STATUS_DOWN, Registry, StationState
 
@@ -129,8 +129,7 @@ class HealthMonitor:
             if now < st.rate_limit_until:
                 continue
             interval = self._station_probe_interval(st)
-            cooling = (st.status == STATUS_DOWN
-                       and now - st.down_since < self.gateway.cool_down)
+            cooling = now < st.breaker_until(self.gateway)
             due = now - st.last_probe_at >= interval
             quota_due = self._quota_recovery_due(st, now)
             if quota_due:
@@ -222,50 +221,51 @@ class HealthMonitor:
             st._persist_state()
             return st.go_usage_view()
 
-    async def _probe_balance(self, st: StationState) -> None:
+    async def _probe_balance(self, st: StationState) -> float | None:
         """探测站点余额（credit_grants 接口）。
 
         OpenAI/one-api/new-api 兼容格式：{"total_available": ...}
-        站点不支持（404/401/超时）时静默降级 balance=None，不影响其他功能。
+        站点不支持或请求失败时返回 None，保留上次读数供展示。
         """
         client = self.registry.ensure_client(st)
+        cfg, quota_revision = st.cfg, st.quota_revision
         url = st.cfg.api_base + BALANCE_PATH
         headers = {"Authorization": f"Bearer {st.cfg.api_key}", **st.cfg.headers}
         st.balance_at = time.time()
         try:
-            resp = await client.get(url, headers=headers,
+            resp = await client.get(url, headers=headers, follow_redirects=False,
                                     timeout=httpx.Timeout(
                                         connect=self.gateway.connect_timeout,
                                         read=10.0, write=10.0, pool=10.0))
-            if resp.status_code < 400:
+            if (200 <= resp.status_code < 300 and st.cfg is cfg and st.enabled
+                    and self.registry.get(cfg.name) is st and quota_revision == st.quota_revision):
                 try:
                     data = json.loads(resp.content.decode("utf-8", errors="replace"))
                 except json.JSONDecodeError:
                     return
                 available = (data.get("total_available")
                              if isinstance(data, dict) else None)
-                if isinstance(available, (int, float)):
+                if isinstance(available, (int, float)) and not isinstance(available, bool) and math.isfinite(available):
                     st.balance = float(available)
                     # 配额耗尽后自动恢复：余额探测到有钱（权威信号）即重新启用，
                     # 无需人工点重置（不支持余额接口的站仍保持人工 reset 模式）
-                    if st.quota_exhausted and st.balance > 0:
-                        st.reset_quota()
+                    if st.quota_exhausted and cfg.billing == "balance" and st.balance > 0:
+                        st.restore_funds()
                         await self.notifier.send(
                             "station_quota_restored", st.cfg.name,
-                            f"探测到余额 ${st.balance:.2f}，已自动恢复路由")
-                        print(f"[health] {st.cfg.name} 余额恢复 ${st.balance:.2f}，自动启用")
+                            f"探测到余额 ${st.balance:.2f}，已解除余额保护")
                     threshold = self.gateway.balance_alert_threshold
                     if st.balance < threshold:
                         await self.notifier.send(
                             "balance_low", st.cfg.name,
                             f"余额不足预警: ${st.balance:.2f}（低于 ${threshold:.2f}，请及时充值）")
-            # 非 2xx（404 等）：不支持，保持 balance=None 静默降级
+                    return float(available)
         except (httpx.TimeoutException, httpx.TransportError) as e:
             if isinstance(e, httpx.PoolTimeout):
                 self.registry.reset_client(st, expected_client=client)
             pass  # 网络异常静默降级
         except Exception as e:  # noqa: BLE001
-            print(f"[health] {st.cfg.name} 余额探测异常: {e}")
+            print(f"[health] {st.cfg.name} 余额探测异常: {type(e).__name__}")
 
     async def _notify_changes(self) -> None:
         """每轮探测后统一刷新评分，并检测状态变化推送 webhook（挂机托管）。"""
@@ -278,19 +278,19 @@ class HealthMonitor:
                 if cur == "down":
                     await self.notifier.send(
                         "station_down", st.cfg.name,
-                        f"连续失败 {st.consecutive_failures} 次熔断: {st.last_error[:120]}")
+                        f"连续失败 {st.consecutive_failures} 次，已熔断。{st.breaker_reason[:160]}")
                 elif cur == "up" and prev == "down":
                     await self.notifier.send(
                         "station_up", st.cfg.name,
-                        f"探测恢复，已重新加入路由（延迟 {st.ema_latency and round(st.ema_latency*1000, 1)}ms）")
+                        "站点已通过恢复验证，生成熔断已解除")
                 elif cur == "quota":
                     await self.notifier.send(
                         "station_quota", st.cfg.name,
-                        f"配额问题: {st.quota_error[:120]}（将自动探测直到额度恢复）")
+                        f"已进入额度保护。{st.quota_error[:160]}")
                 elif cur == "up" and prev == "quota":
                     await self.notifier.send(
                         "station_quota_recovered", st.cfg.name,
-                        "自动探测确认额度已恢复，已重新加入路由")
+                        "额度保护已解除")
             self._prev_status[st.cfg.name] = cur
 
     def _quota_recovery_due(self, st: StationState, now: float) -> bool:
@@ -325,105 +325,48 @@ class HealthMonitor:
         st.quota_probe_backoff = min(cap, current * 2)
 
     async def probe_quota_recovery(self, st: StationState, *, manual: bool = False) -> bool:
-        """探测配额耗尽站点是否已恢复额度；仍无额度则继续退避探测。
-
-        /models 成功不代表有额度。按首次耗尽来源对症探测：
-        - models：再打 /models，不再报配额即恢复
-        - chat/request：打 1 token 生成探测，成功或非配额 4xx 即恢复
-        """
+        """Only a fresh generation or a positive balance can confirm funds."""
+        cfg, quota_revision, breaker_revision = st.cfg, st.quota_revision, st.breaker_revision
         st.quota_probe_at = time.time()
-        source = st.quota_source or "request"
-        recovered = False
-        detail = ""
-
-        if source == "models":
-            if manual:
-                status, latency, err = await self._generation_probe(st)
-                if status == "ok":
-                    recovered = True
-                    detail = "管理员手动生成探测已成功"
-                    if latency is not None:
-                        st.record_probe(latency)
-                else:
-                    detail = ((err.message if err else "") or
-                              "手动生成探测未能确认额度恢复")
-                if recovered:
-                    st.reset_quota()
-                    st.quota_probe_error = ""
-                    print(f"[health] {st.cfg.name} 额度探测恢复: {detail}")
-                    return True
-                st.quota_probe_error = detail
-                self._advance_quota_backoff(st)
-                return False
-            previous_check = st.models_checked_at if st.cfg.probe_models else st.last_probe_at
+        try_balance = cfg.billing == "balance" and cfg.probe_balance
+        if st.quota_source == "models" and not manual:
+            previous = st.models_checked_at if cfg.probe_models else st.last_probe_at
             await self.probe(st)
-            checked = st.models_checked_at if st.cfg.probe_models else st.last_probe_at
-            if checked == previous_check:
-                if st.cfg.billing == "balance" and st.cfg.probe_balance:
-                    await self._probe_balance(st)
-                    if st.balance is not None and st.balance > 0:
-                        recovered = True
-                        detail = f"模型目录仍在缓存，余额已恢复至 ${st.balance:.2f}"
-                    elif st.balance is not None:
-                        detail = f"模型目录仍在缓存，余额仍不足 ${st.balance:.2f}"
-                    else:
-                        detail = "模型目录仍在缓存，且余额接口不可用；未发送生成检查"
-                else:
-                    detail = "模型接口尚在缓存或冷却期，未发送恢复检查"
-            elif st.last_probe_quota:
-                detail = st.last_probe_error or "模型探测仍无额度"
-            elif st.last_probe_ok and st.cfg.probe_balance and st.cfg.billing == "balance":
-                await self._probe_balance(st)
-                if st.balance is not None and st.balance > 0:
-                    recovered = True
-                    detail = f"模型目录已恢复且余额为 ${st.balance:.2f}"
-                elif st.balance is not None:
-                    detail = f"目录可达但余额仍不足 ${st.balance:.2f}"
-                else:
-                    detail = "目录可达但余额接口不可用，不能据此确认额度已恢复"
-            elif st.last_probe_ok:
-                detail = "模型目录恢复不证明生成额度可用，等待真实成功调用或管理员确认"
-            else:
-                detail = st.last_probe_error or "模型探测失败"
-        else:
-            if (not manual and
-                    (not self.gateway.generation_probe_enabled or not st.cfg.probe_chat)):
-                detail = "已关闭生成探测，保留额度保护；等待业务成功或手动确认"
-                st.quota_probe_error = detail
-                self._advance_quota_backoff(st)
-                return False
+            checked = st.models_checked_at if cfg.probe_models else st.last_probe_at
+            cached = checked == previous
+            try_balance = try_balance and (cached or st.last_probe_ok is True)
+            detail = ("模型接口尚在缓存或冷却期，未发送生成检查" if cached else
+                      "模型目录可达，尚未确认生成额度" if st.last_probe_ok else
+                      st.last_probe_error or "模型探测失败")
+        elif manual or self.gateway.generation_probe_enabled and cfg.probe_chat:
             status, latency, err = await self._generation_probe(st)
-            if status == "ok":
-                recovered = True
-                detail = "生成探测已恢复"
+            if (status == "ok" and st.cfg is cfg and st.enabled
+                    and self.registry.get(cfg.name) is st and st.quota_revision == quota_revision):
+                st.restore_funds()
                 if latency is not None:
-                    st.record_probe(latency)
-            elif status == "quota":
-                detail = (err.message if err else "") or "生成探测仍无额度"
-            elif status == "skip":
-                if (st.cfg.billing == "balance" and st.cfg.probe_balance):
-                    await self._probe_balance(st)
-                    if st.balance is not None and st.balance > 0:
-                        recovered = True
-                        detail = f"余额已恢复 ${st.balance:.2f}"
-                    elif st.balance is not None:
-                        detail = f"余额仍不足 ${st.balance:.2f}"
-                    else:
-                        detail = (err.message if err else "无可用探测模型且余额不可查，无法确认额度")
-                else:
-                    detail = (err.message if err else "无可用探测模型，无法确认额度")
-            else:
-                detail = (err.message if err else "") or "生成探测失败"
+                    st.record_probe(latency, revision=breaker_revision)
+                return True
+            detail = err.message if err else "生成探测未能确认额度恢复"
+            try_balance = try_balance and status == "skip"
+        else:
+            detail = "已关闭生成探测，等待业务成功或手动确认"
+            try_balance = False
 
-        if recovered:
-            st.reset_quota()
-            st.quota_probe_error = ""
-            print(f"[health] {st.cfg.name} 额度探测恢复: {detail}")
-            return True
-        st.quota_probe_error = detail
-        self._advance_quota_backoff(st)
-        print(f"[health] {st.cfg.name} 额度仍不可用: {detail[:120]}，"
-              f"{st.quota_probe_backoff:.0f}s 后再探")
+        if st.cfg is not cfg or not st.enabled or self.registry.get(cfg.name) is not st:
+            return False
+        if try_balance and st.quota_revision == quota_revision:
+            balance = await self._probe_balance(st)
+            if st.cfg is not cfg or not st.enabled or self.registry.get(cfg.name) is not st:
+                return False
+            if st.quota_revision == quota_revision and balance is not None:
+                if balance > 0:
+                    if st.quota_exhausted:
+                        st.restore_funds()
+                    return True
+                detail = f"余额仍不足 ${balance:.2f}"
+        if st.quota_exhausted and st.quota_revision == quota_revision:
+            st.quota_probe_error = detail
+            self._advance_quota_backoff(st)
         return False
 
     async def _generation_probe(
@@ -432,6 +375,7 @@ class HealthMonitor:
         """One generation at a time; manual checks also respect upstream backoff."""
         now = time.time()
         reason = ""
+        origin = self.registry.ensure_origin_limiter(st)
         if st.cfg.provider == "chatgpt":
             reason = "ChatGPT 订阅不发送后台 ping；请通过业务请求或手动智商测试验证"
         elif st.cfg.provider == "opencode" and st.cfg.opencode_plan == "go":
@@ -440,19 +384,31 @@ class HealthMonitor:
             reason = "站点已停用，未发送生成请求"
         elif now < st.rate_limit_until:
             reason = f"上游限流冷却中，{math.ceil(st.rate_limit_until - now)} 秒后可测试"
-        elif st.status == STATUS_DOWN and now < st.down_since + self.gateway.cool_down:
-            reason = f"网关熔断保护中，{math.ceil(st.down_since + self.gateway.cool_down - now)} 秒后可测试"
-        elif st.recovery_inflight:
-            reason = "正在用业务请求验证恢复，请稍后再试"
+        elif now < st.breaker_until(self.gateway):
+            reason = f"网关熔断保护中，{math.ceil(st.breaker_until(self.gateway) - now)} 秒后可测试"
+        elif origin.recovery_required and origin.covers(st):
+            reason = "共享上游正在冷却或等待业务请求验证，暂缓生成检查"
+        elif self.registry.credential_recovery_busy(st):
+            reason = "此凭据正在验证恢复，请稍后再试"
+        elif st.status == STATUS_DOWN and now < st.recovery_attempt_at + max(1.0, self.gateway.cool_down):
+            reason = "此凭据正在等待下一次恢复验证"
         elif st.generation_probe_lock.locked() or now - st.probe_chat_at < 60:
             reason = "生成测试正在执行或距上次不足 60 秒，请稍后再试"
         if reason:
             return "skip", None, UpstreamError(st.cfg.name, 0, reason)
         sem = self.registry.ensure_semaphore(st)
-        if sem.locked():
+        if sem.locked() or origin.semaphore.locked():
             return "skip", None, UpstreamError(st.cfg.name, 0, "站点并发已满，未发送生成请求")
-        async with st.generation_probe_lock, sem:
-            result = await self._send_generation_probe(st)
+        async with st.generation_probe_lock, sem, origin.semaphore:
+            recovery = st.status == STATUS_DOWN
+            if recovery:
+                st.recovery_attempt_at = now
+                st.recovery_inflight = True
+            try:
+                result = await self._send_generation_probe(st)
+            finally:
+                if recovery and st.recovery_attempt_at == now:
+                    st.recovery_inflight = False
             status, _, err = result
             st.generation_probe_ok = None if status == "skip" else status == "ok"
             st.generation_probe_error = err.message if err else ""
@@ -510,19 +466,29 @@ class HealthMonitor:
         # A 30s cap falsely marks healthy stations as failed and re-trips the breaker.
         probe_read_timeout = max(30.0, min(st.cfg.timeout, 120.0))
         try:
-            resp = await client.post(url, json=body, headers=headers,
+            resp = await client.post(url, json=body, headers=headers, follow_redirects=False,
                                      timeout=httpx.Timeout(
                                          connect=self.gateway.connect_timeout,
                                          read=probe_read_timeout, write=10.0, pool=10.0))
             if st.cfg is not probe_config or not st.enabled:
                 return "skip", None, UpstreamError(st.cfg.name, 0, "站点配置已变更，忽略旧配置的生成测试结果")
             latency = time.perf_counter() - t0
-            if resp.status_code < 400:
-                st.last_probe_ok = True
-                st.last_probe_latency = latency
-                st.last_probe_error = ""
-                st.last_probe_quota = False
-                return "ok", latency, None
+            if 200 <= resp.status_code < 300:
+                try:
+                    result = resp.json()
+                except (ValueError, UnicodeDecodeError):
+                    result = None
+                if completed_result(path, result):
+                    st.last_probe_ok = True
+                    st.last_probe_latency = latency
+                    st.last_probe_error = ""
+                    st.last_probe_quota = False
+                    return "ok", latency, None
+                if not isinstance(result, dict) or not (result.get("error") or result.get("type") == "error"):
+                    st.last_probe_ok = False
+                    st.last_probe_error = "生成接口未返回该协议的有效生成结果"
+                    st.last_probe_quota = False
+                    return "client_error", latency, UpstreamError(st.cfg.name, resp.status_code, st.last_probe_error)
             err = classify_error(st.cfg.name, resp.status_code, resp.content)
             st.last_probe_ok = False
             st.last_probe_error = str(err)
@@ -535,7 +501,7 @@ class HealthMonitor:
                     wait_source="upstream" if _retry_after_seconds(resp.headers.get("retry-after")) > self.gateway.rate_limit_cooldown else "gateway")
             if err.quota:
                 return "quota", latency, err
-            if err.status_code >= 500:
+            if err.trips_breaker:
                 return "server_error", latency, err
             return "client_error", latency, err
         except (httpx.TimeoutException, httpx.TransportError) as e:
@@ -550,8 +516,7 @@ class HealthMonitor:
                 st.last_probe_error = str(err)
                 st.last_probe_quota = False
                 return "skip", None, err
-            err = UpstreamError(
-                st.cfg.name, 0, f"真实链路探测失败: {type(e).__name__}")
+            err = connect_error(st.cfg.name, e)
             st.last_probe_ok = False
             st.last_probe_error = str(err)
             st.last_probe_quota = False
@@ -559,11 +524,11 @@ class HealthMonitor:
         except Exception as e:  # noqa: BLE001
             if st.cfg is not probe_config or not st.enabled:
                 return "skip", None, UpstreamError(st.cfg.name, 0, "已忽略旧配置的生成测试结果")
-            err = UpstreamError(st.cfg.name, 0, f"真实链路探测异常: {e}")
-            st.last_probe_ok = False
+            err = UpstreamError(st.cfg.name, 0, f"网关生成检查异常（{type(e).__name__}）")
+            st.last_probe_ok = None
             st.last_probe_error = str(err)
             st.last_probe_quota = False
-            return "server_error", None, err
+            return "skip", None, err
 
     async def _probe_chat(self, st: StationState) -> None:
         """真实生成链路探测：极小请求验证能真正出活（需站声明模型）。
@@ -584,29 +549,31 @@ class HealthMonitor:
             return
         if status == "ok":
             if latency is not None:
-                st.record_probe(latency)
+                st.record_probe(latency, revision=revision)
             return
         if status == "quota" and err is not None:
             st.mark_quota_exhausted(err, source="chat")
             await self.notifier.send(
                 "station_quota", st.cfg.name,
-                f"探测发现配额问题: {err.message[:120]}（将自动探测直到额度恢复）")
+                f"生成测试收到上游额度拒绝。{err.message[:160]}")
             return
-        if status == "server_error":
+        if status == "server_error" and err is not None:
             self._mark_failure(st, err, source="generation_probe", revision=revision)
 
     async def test_generation(self, st: StationState) -> dict:
         """Explicit one-shot test; does not enable background generation."""
         model = st.selected_probe_model
         revision = st.breaker_revision
+        quota_revision = st.quota_revision
         status, latency, err = await self._generation_probe(st)
         if status == "ok":
-            st.reset_quota()
+            if st.quota_exhausted and st.quota_revision == quota_revision:
+                st.restore_funds()
             if latency is not None:
-                st.record_probe(latency)
+                st.record_probe(latency, revision=revision)
         elif status == "quota" and err:
             st.mark_quota_exhausted(err, source="chat")
-        elif status == "server_error":
+        elif status == "server_error" and err is not None:
             self._mark_failure(st, err, source="generation_probe", revision=revision)
         return {"name": st.cfg.name, "model": model, "ok": status == "ok",
                 "skipped": status == "skip", "error": err.message if err else "",
@@ -626,7 +593,7 @@ class HealthMonitor:
         path = st.cfg.probe_path if st.cfg.probe_path.startswith("/") else "/" + st.cfg.probe_path
         url = st.cfg.models_url if path == "/models" else st.cfg.api_base + path
         headers = inference_headers(st.cfg, catalog=True)
-        cfg, revision = st.cfg, st.breaker_revision
+        cfg = st.cfg
         t0 = time.perf_counter()
         st.last_probe_at = time.time()
         st.last_probe_kind = "connection"
@@ -634,13 +601,14 @@ class HealthMonitor:
             resp = await client.get(
                 url,
                 headers=headers,
+                follow_redirects=False,
                 timeout=httpx.Timeout(connect=self.gateway.connect_timeout,
                                       read=10.0, write=10.0, pool=10.0),
             )
             if st.cfg is not cfg or not st.enabled:
                 return
             latency = time.perf_counter() - t0
-            if resp.status_code < 400:
+            if 200 <= resp.status_code < 300:
                 st.last_probe_ok = True
                 st.last_probe_latency = latency
                 st.last_probe_error = ""
@@ -659,15 +627,14 @@ class HealthMonitor:
                     st.mark_quota_exhausted(err, source="models")
                     await self.notifier.send(
                         "station_quota", st.cfg.name,
-                        f"探测发现配额问题: {err.message[:120]}（将自动探测直到额度恢复）")
+                        f"连接检查收到上游额度拒绝。{err.message[:160]}")
                 elif err.status_code == 429:
                     st.mark_rate_limited(max(
                         self.gateway.rate_limit_cooldown,
                         _retry_after_seconds(resp.headers.get("retry-after")),
                     ), reason=str(err), source="connection_probe",
                         wait_source="upstream" if _retry_after_seconds(resp.headers.get("retry-after")) > self.gateway.rate_limit_cooldown else "gateway")
-                elif err.status_code == 408 or err.status_code >= 500:
-                    self._mark_failure(st, err, revision=revision)
+                st._record_history(False)
         except (httpx.TimeoutException, httpx.TransportError) as e:
             if st.cfg is not cfg or not st.enabled:
                 return
@@ -679,23 +646,21 @@ class HealthMonitor:
                 st.last_probe_error = "网关本地连接池已重置，本次检查未计入站点故障，请稍后重试"
                 return
             st.last_probe_ok = False
-            st.last_probe_error = f"探测失败: {type(e).__name__}"
-            self._mark_failure(st, revision=revision)
+            st.last_probe_error = str(connect_error(cfg.name, e))
+            st._record_history(False)
         except Exception as e:  # noqa: BLE001 保证探测健壮
             if st.cfg is not cfg or not st.enabled:
                 return
             st.last_probe_ok = False
             st.last_probe_latency = None
-            st.last_probe_error = f"探测异常: {e}"
+            st.last_probe_error = f"网关连接检查异常（{type(e).__name__}）"
             st.last_probe_quota = False
-            self._mark_failure(st, revision=revision)
+            st._record_history(False)
 
-    def _mark_failure(self, st: StationState, err: UpstreamError | None = None,
-                      *, source: str = "connection_probe", revision: int | None = None) -> None:
+    def _mark_failure(self, st: StationState, err: UpstreamError,
+                      *, source: str, revision: int) -> None:
         st._record_history(False)  # 探测失败 → 热力图红格
-        st.mark_transient_failure(
-            err or UpstreamError(st.cfg.name, 0, st.last_probe_error or "连接检查失败"),
-            self.gateway, source=source, revision=revision)
+        st.mark_transient_failure(err, self.gateway, source=source, revision=revision)
 
     async def discover_models(self, st: StationState, *, manual: bool = False) -> None:
         """Read key-visible metadata only. No generation, endpoint guessing or fan-out.

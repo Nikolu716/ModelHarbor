@@ -481,7 +481,7 @@ class ProxyActivityTests(unittest.IsolatedAsyncioTestCase):
         async def handler(request: httpx.Request) -> httpx.Response:
             nonlocal upstream_calls
             upstream_calls += 1
-            return httpx.Response(200, json={"id": "recovered"})
+            return httpx.Response(200, json={"id": "recovered", "status": "completed", "output": []})
 
         alpha.client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
         with tempfile.TemporaryDirectory() as directory:

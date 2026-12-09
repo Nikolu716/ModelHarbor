@@ -372,7 +372,7 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
         summary = self.store.summaries(self.registry)['alpha']
         self.assertEqual((summary['retry_reason'], summary['retry_after_seconds']), ('overloaded', 0.25))
 
-    async def test_retry_after_is_capped_to_fit_total_timeout(self):
+    async def test_retry_after_beyond_total_timeout_prevents_second_submission(self):
         await self.set_replies(
             httpx.Response(429, headers={'Retry-After': '9999'}, json={'error': {'message': 'overloaded'}}),
             self.reply,
@@ -382,11 +382,10 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
             delays.append(delay)
         with patch('app.visual_tests.asyncio.sleep', side_effect=sleep):
             result = await self.runner.run(self.st, {'retry_on_transient_error': True}, None)
-        self.assertTrue(result['ok'], result['error'])
-        self.assertEqual(len(delays), 1)
-        self.assertGreater(delays[0], 0)
-        self.assertLessEqual(delays[0], 120)
-        self.assertEqual(result['retry_after_seconds'], delays[0])
+        self.assertFalse(result['ok'])
+        self.assertEqual((result['attempt_count'], result['retry_used'], len(self.calls)), (1, False, 1))
+        self.assertEqual(delays, [])
+        self.assertEqual(result['retry_after_seconds'], 9999)
 
     async def test_complete_empty_visible_response_retries_and_aggregates_usage(self):
         await self.set_replies(
@@ -750,6 +749,33 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(HTTPException):
             await self.runner.run(self.st, {}, None)
         self.assertEqual(self.calls, [])
+
+    async def test_half_open_visual_test_serializes_credential_and_uses_one_origin_slot(self):
+        from app.router import Router
+        self.gateway.origin_max_concurrency = 1
+        self.st.status, self.st.down_since = "down", 0
+        peer = self.registry.add_station(StationConfig("peer", self.st.cfg.base_url, "another-key", models=["first"]))
+        entered, release = asyncio.Event(), asyncio.Event()
+        async def slow(request):
+            self.calls.append(request)
+            entered.set()
+            await release.wait()
+            return httpx.Response(503, text="overloaded")
+        await self.st.client.aclose()
+        self.st.client = httpx.AsyncClient(transport=httpx.MockTransport(slow))
+        task = asyncio.create_task(self.runner.run(self.st, {"retry_on_transient_error": True}, None))
+        try:
+            await asyncio.wait_for(entered.wait(), 1)
+            router = Router(self.registry, self.gateway)
+            self.assertTrue(self.st.recovery_inflight)
+            self.assertIsNone(await router.acquire(self.st))
+            self.assertEqual(router.unavailable_reason(peer), "共享上游并发已满")
+        finally:
+            release.set()
+            result = await task
+        self.assertEqual(result["attempt_count"], 1)
+        self.assertFalse(self.st.recovery_inflight)
+        self.assertIsNone(router.unavailable_reason(peer))
 
     async def test_rate_limit_is_respected_without_retries_or_health_mutation(self):
         self.reply = httpx.Response(429, headers={'Retry-After': '240'}, json={'error': {'message': 'limited'}})

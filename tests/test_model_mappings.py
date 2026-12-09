@@ -388,6 +388,16 @@ class MappingProxyTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.registry.route_activity_snapshot()['inflight'], 0)
         self.assertFalse(self.log.events[-1]['ok'])
 
+    async def test_mapped_stream_refusal_does_not_trip_the_station_breaker(self):
+        self.gateway.fail_threshold = 1
+        self.tail = sse({'choices': [{'delta': {'refusal': 'Cannot fulfill this request.'}}]})
+        result = await self.dispatch(stream=True)
+        self.assertEqual(result.status_code, 200)
+        content = b''.join([chunk async for chunk in result.body_iterator])
+        self.assertIn(b'content_policy_violation', content)
+        self.assertFalse(self.log.events[-1]['ok'])
+        self.assertEqual((self.go.consecutive_failures, self.go.status), (0, "up"))
+
     async def test_circuit_cooldown_and_business_recovery_are_kept(self):
         self.go.status = 'down'
         self.go.down_since = time.time()

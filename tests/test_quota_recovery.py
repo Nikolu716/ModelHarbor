@@ -149,6 +149,44 @@ class QuotaRecoveryTests(unittest.TestCase):
 
 
 class QuotaHandleFailureTests(unittest.TestCase):
+    def test_request_rejections_and_ambiguous_billing_messages(self):
+        for status, payload in (
+                (409, "request conflict"), (413, "payload too large"), (429, "per minute"),
+                (200, '{"error":{"code":"model_not_found"}}'),
+                (503, '{"error":{"code":"context_length_exceeded"}}')):
+            self.assertFalse(classify_error("alpha", status, payload).trips_breaker)
+        for status, payload in ((500, "billing service unavailable"), (503, "failed to fetch quota")):
+            error = classify_error("alpha", status, payload)
+            self.assertFalse(error.quota)
+            self.assertTrue(error.trips_breaker)
+        self.assertFalse(classify_error("alpha", 403, "Subscription does not include this model").quota)
+        funds = classify_error("alpha", 200, '{"error":{"type":"invalid_request_error","message":"Insufficient account funds"}}')
+        self.assertTrue(funds.quota)
+        self.assertFalse(funds.trips_breaker)
+        cloudflare = classify_error("edge", 502, '{"status":502,"title":"Bad gateway","detail":"Origin failed","instance":"internal-id"}')
+        self.assertTrue(cloudflare.trips_breaker)
+        self.assertEqual(cloudflare.message, "Bad gateway: Origin failed")
+        for status, payload in (
+                (400, '{"error":{"code":"model_not_found"}}'),
+                (503, '{"error":{"message":"No available channel for model example under group default"}}'),
+                (503, '{"error":{"code":"model_unavailable"}}')):
+            err = classify_error("alpha", status, payload)
+            self.assertTrue(err.retryable)
+            self.assertFalse(err.trips_breaker)
+            self.assertFalse(err.quota)
+
+    def test_connect_diagnostic_keeps_dns_category_without_exception_text(self):
+        import socket
+        import httpx
+        from app.errors import connect_error
+        error = httpx.ConnectError("private user@host")
+        error.__cause__ = ExceptionGroup("private network", [socket.gaierror(11001, "private host")])
+        detail = connect_error("alpha", error).message
+        self.assertIn("ConnectError", detail)
+        self.assertIn("DNS 11001", detail)
+        self.assertNotIn("private", detail)
+        self.assertFalse(connect_error("alpha", httpx.LocalProtocolError("private header")).trips_breaker)
+
     def test_rolling_and_concurrency_quota_429s_cool_only_the_affected_key(self):
         from app.proxy import OpenAIProxy
         gateway = GatewayConfig(fail_threshold=1)

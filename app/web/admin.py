@@ -631,9 +631,7 @@ def create_admin_router(registry: Registry, gateway: GatewayConfig,
             raise HTTPException(404, f"中转站不存在: {name}")
         next_cfg = dataclasses.replace(st.cfg, enabled=not st.enabled)
         _persist(_configs_with(next_cfg))
-        st.cfg = next_cfg
-        st.enabled = next_cfg.enabled
-        st._update_score()
+        registry.update_station(name, {"enabled": next_cfg.enabled})
         if st.enabled:
             # 重新启用后允许立即探测
             st.last_probe_at = 0.0
@@ -703,7 +701,7 @@ def create_admin_router(registry: Registry, gateway: GatewayConfig,
         else:
             recovered = await monitor.probe_quota_recovery(st, manual=True)
         print(f"[admin] {name} 额度探测: "
-              f"{'已恢复' if recovered else '仍无额度，继续自动探测'}")
+              f"{'已恢复' if recovered else '本次未确认恢复'}")
         if recovered and notifier is not None:
             await notifier.send("station_reset", name, "探测确认额度已恢复")
         return {
